@@ -1,0 +1,8 @@
+# 데스크톱 UI 프레임워크 (HTML/CSS/JS 기반 창 실행)
+pywebview>=5.0
+
+# 안전한 HTTPS 파일 다운로드용 HTTP 클라이언트
+requests>=2.31.0
+
+# 단위 테스트 실행 프레임워크
+pytest>=8.0.0

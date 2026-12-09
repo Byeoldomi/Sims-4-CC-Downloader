@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sims 4 CC Downloader</title>
+  <link rel="preconnect" href="https://hangeul.pstatic.net" />
+  <link rel="stylesheet" href="https://hangeul.pstatic.net/hangeul_static/css/nanum-square-round.css" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 1. 상단 헤더 카드 -->
+    <header class="card header-card">
+      <div class="brand-group">
+        <div class="plumbob-badge" aria-hidden="true">
+          <svg viewBox="0 0 40 48" class="plumbob-svg" fill="none">
+            <polygon points="20,2 35,24 20,46 5,24" fill="#22C55E" />
+            <polygon points="20,2 28,24 20,46 12,24" fill="#4ADE80" />
+            <polygon points="20,2 35,24 20,24" fill="#86EFAC" opacity="0.55" />
+            <polygon points="20,24 5,24 20,46" fill="#15803D" opacity="0.35" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Sims 4 CC Downloader</h1>
+          <p class="subtitle">3중 보안 검증으로 안전하게 관리하는 심즈 4 커스텀 콘텐츠(.package) 보관함</p>
+        </div>
+      </div>
+
+      <div class="mods-folder-area">
+        <button id="openAchievementsBtn" type="button" class="pill-btn pill-btn--ghost" title="달성한 수집·보안 업적 확인">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M6 3.5h8v3.8a4 4 0 0 1-8 0V3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            <path d="M6 5H4.2a1.4 1.4 0 0 0-1.4 1.4c0 1.7 1.3 3 3 3.1M14 5h1.8a1.4 1.4 0 0 1 1.4 1.4c0 1.7-1.3 3-3 3.1M10 11.3v3.2M7 16.5h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>업적</span>
+          <span id="achievementProgressChip" class="inline-count-chip">0/5</span>
+        </button>
+
+        <button id="openDomainsBtn" type="button" class="pill-btn pill-btn--ghost" title="허용·차단 도메인 보안 규칙 관리">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M10 2.5 16.2 5v4.3c0 4.1-2.6 7-6.2 8.2-3.6-1.2-6.2-4.1-6.2-8.2V5L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            <path d="m7.5 10 1.8 1.8 3.4-3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>도메인 규칙</span>
+        </button>
+
+        <div id="modsPathBadge" class="path-badge path-badge--unset" title="현재 설정된 심즈 4 Mods 폴더 경로">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4a1.5 1.5 0 0 1 1.15.54l1.1 1.32a1.5 1.5 0 0 0 1.15.54H16A1.5 1.5 0 0 1 17.5 7.9v6.6A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+          </svg>
+          <span id="modsPathText" class="path-text">Mods 폴더를 지정해 주세요</span>
+        </div>
+
+        <button id="selectModsBtn" type="button" class="pill-btn pill-btn--energized">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3.2l1.4 1.6h6.4A1.5 1.5 0 0 1 17 8.1v6.4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+            <path d="M10 9.5v4M8 11.5h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+          <span>Mods 폴더 선택</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 2. CC 수동 등록 카드 -->
+    <section class="card register-card" aria-labelledby="registerHeading">
+      <div class="section-header">
+        <div class="section-title-wrap">
+          <h2 id="registerHeading">새 CC 항목 등록</h2>
+        </div>
+        <span class="section-hint">공식 공개 배포글과 HTTPS 링크만 등록 가능하며 .package 파일만 안전하게 배치됩니다</span>
+      </div>
+
+      <form id="ccRegisterForm" class="register-form" novalidate>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">CC 이름 <strong class="req">*</strong></span>
+            <input id="ccName" name="name" type="text" placeholder="예: Cozy Wave Hair" required />
+          </label>
+
+          <label class="field">
+            <span class="field-label">제작자 <strong class="req">*</strong></span>
+            <input id="creatorName" name="creator_name" type="text" placeholder="예: SimCreator" required />
+          </label>
+
+          <label class="field">
+            <span class="field-label">유형</span>
+            <select id="ccCategory" name="category">
+              <option value="hair">헤어 (Hair)</option>
+              <option value="clothes">의상 (Clothes)</option>
+              <option value="makeup">메이크업 (Makeup)</option>
+              <option value="skin">스킨 (Skin)</option>
+              <option value="preset">프리셋 (Preset)</option>
+              <option value="accessory">액세서리 (Accessory)</option>
+              <option value="pose">포즈 (Pose)</option>
+              <option value="furniture">가구 (Furniture)</option>
+              <option value="build">건축 (Build)</option>
+              <option value="etc">기타 (Etc)</option>
+            </select>
+          </label>
+
+          <div class="field">
+            <label for="subFolder" class="field-label">하위 폴더 (선택, 최대 5단계)</label>
+            <div class="input-with-btn">
+              <input id="subFolder" name="sub_folder" type="text" placeholder="예: Hair/SimCreator" />
+              <button id="selectSubFolderBtn" type="button" class="pill-btn pill-btn--ghost pill-btn--sm" title="Mods 폴더 내부 하위 폴더 찾아보기">
+                <span>폴더 찾기</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="field field--wide">
+            <label for="sourceUrl" class="field-label">배포글 URL <strong class="req">*</strong></label>
+            <div class="input-with-btn">
+              <input id="sourceUrl" name="source_url" type="url" placeholder="https://..." required />
+              <button id="extractMetaBtn" type="button" class="pill-btn pill-btn--inspired pill-btn--sm" title="공개 배포글에서 제목과 제작자 정보를 자동으로 채웁니다">
+                <span>정보 자동 채우기</span>
+              </button>
+            </div>
+          </div>
+
+          <label class="field field--wide">
+            <span class="field-label">다운로드 URL <strong class="req">*</strong></span>
+            <input id="downloadUrl" name="download_url" type="url" placeholder="https://..." required />
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button id="registerSubmitBtn" type="submit" class="pill-btn pill-btn--energized">
+            <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.7" />
+              <path d="M10 6.8v6.4M6.8 10h6.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+            <span>CC 목록에 등록</span>
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 3. 무드렛·유형·제작자 필터 및 검색 바 -->
+    <section class="card filter-card" aria-label="상태, 유형 및 제작자 필터">
+      <div class="filter-row">
+        <span class="filter-group-label">상태</span>
+        <div id="statusFilterGroup" class="pill-group" role="group" aria-label="상태 필터">
+          <button type="button" class="filter-pill is-active" data-status="all">
+            <span>전체</span>
+            <span class="pill-count" data-count-status="all">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--inspired" data-status="pending">
+            <span>대기</span>
+            <span class="pill-count" data-count-status="pending">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--focused" data-status="downloading">
+            <span>진행중</span>
+            <span class="pill-count" data-count-status="downloading">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--happy" data-status="completed">
+            <span>완료</span>
+            <span class="pill-count" data-count-status="completed">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--uncomfortable" data-status="blocked">
+            <span>보안차단</span>
+            <span class="pill-count" data-count-status="blocked">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--uncomfortable" data-status="failed">
+            <span>실패</span>
+            <span class="pill-count" data-count-status="failed">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="filter-divider"></div>
+
+      <div class="filter-row">
+        <span class="filter-group-label">CC 유형</span>
+        <div id="categoryFilterGroup" class="pill-group" role="group" aria-label="유형 필터">
+          <button type="button" class="filter-pill is-active" data-category="all">전체</button>
+          <button type="button" class="filter-pill" data-category="hair">헤어</button>
+          <button type="button" class="filter-pill" data-category="clothes">의상</button>
+          <button type="button" class="filter-pill" data-category="makeup">메이크업</button>
+          <button type="button" class="filter-pill" data-category="skin">스킨</button>
+          <button type="button" class="filter-pill" data-category="preset">프리셋</button>
+          <button type="button" class="filter-pill" data-category="accessory">액세서리</button>
+          <button type="button" class="filter-pill" data-category="pose">포즈</button>
+          <button type="button" class="filter-pill" data-category="furniture">가구</button>
+          <button type="button" class="filter-pill" data-category="build">건축</button>
+          <button type="button" class="filter-pill" data-category="etc">기타</button>
+        </div>
+      </div>
+
+      <div class="filter-divider"></div>
+
+      <div class="filter-row filter-row--search">
+        <span class="filter-group-label">제작자·검색</span>
+        <div class="search-controls">
+          <select id="creatorFilterSelect" class="compact-select" aria-label="제작자별 분류 필터">
+            <option value="all">전체 제작자</option>
+          </select>
+          <input id="searchQueryInput" class="compact-input" type="search" placeholder="CC 이름, 제작자, 하위 폴더, 파일명 검색..." aria-label="목록 검색" />
+          <button id="resetFiltersBtn" type="button" class="pill-btn pill-btn--ghost pill-btn--sm">필터 초기화</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. CC 리스트 카드 -->
+    <main class="card list-card" aria-labelledby="listHeading">
+      <div class="section-header">
+        <div class="section-title-wrap">
+          <h2 id="listHeading">등록된 CC 목록</h2>
+          <span id="visibleCountBadge" class="count-chip">0개</span>
+        </div>
+
+        <div class="header-btn-group">
+          <button id="batchDownloadBtn" type="button" class="pill-btn pill-btn--inspired pill-btn--sm" title="현재 필터에 표시된 항목들을 순서대로 안전하게 다운로드합니다">
+            <svg viewBox="0 0 16 16" class="icon-sm" fill="none" aria-hidden="true">
+              <path d="M8 2.4v6.6M5.4 6.6 8 9.2l2.6-2.6M2.8 11.4h10.4M4.2 13.6h7.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span id="batchDownloadBtnLabel">표시 목록 일괄 다운로드</span>
+          </button>
+
+          <button id="refreshListBtn" type="button" class="pill-btn pill-btn--ghost pill-btn--sm">
+            <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+              <path d="M16 10a6 6 0 1 1-1.76-4.24M16 4.5v3.25h-3.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>새로고침</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="cc-table">
+          <thead>
+            <tr>
+              <th>CC 이름</th>
+              <th>제작자</th>
+              <th>링크</th>
+              <th>유형</th>
+              <th>상태</th>
+              <th class="col-action">작업</th>
+            </tr>
+          </thead>
+          <tbody id="ccTableBody">
+            <!-- JavaScript에서 동적으로 렌더링 -->
+          </tbody>
+        </table>
+
+        <div id="emptyState" class="empty-state" hidden>
+          <svg viewBox="0 0 64 64" class="empty-svg" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="28" fill="#E0F2FE" />
+            <polygon points="32,14 43,32 32,50 21,32" fill="#0EA5E9" />
+            <polygon points="32,14 38,32 32,50 26,32" fill="#38BDF8" />
+          </svg>
+          <p class="empty-title">표시할 CC 항목이 아직 없습니다</p>
+          <p class="empty-desc">위 등록 카드에서 심즈 4 CC 정보를 추가하거나 필터 조건을 변경해 보세요.</p>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 모달 1: 동일 파일명 충돌 4가지 선택 모달 -->
+  <div id="conflictModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="conflictModalTitle">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="conflictModalTitle">동일한 이름의 파일이 이미 존재합니다</h3>
+      </div>
+      <div class="modal-body">
+        <p id="conflictModalDesc" class="modal-desc"></p>
+
+        <div class="radio-card-list" role="radiogroup" aria-label="파일 충돌 처리 방식">
+          <label class="radio-card">
+            <input type="radio" name="conflictAction" value="backup_overwrite" checked />
+            <div class="radio-card-content">
+              <strong>1. 백업 후 덮어쓰기 (권장)</strong>
+              <span>기존 파일은 백업 폴더(data/backups/)로 안전하게 빼두고 새 파일로 교체합니다.</span>
+            </div>
+          </label>
+
+          <label class="radio-card">
+            <input type="radio" name="conflictAction" value="replace_overwrite" />
+            <div class="radio-card-content">
+              <strong>2. 완전 교체</strong>
+              <span>별도 백업을 남기지 않고 기존 파일을 제거한 뒤 새 파일로 교체합니다.</span>
+            </div>
+          </label>
+
+          <label class="radio-card">
+            <input type="radio" name="conflictAction" value="rename_keep" />
+            <div class="radio-card-content">
+              <strong>3. 다른 이름으로 함께 저장</strong>
+              <span>기존 파일을 그대로 두고, 아래에 지정한 새 파일명으로 함께 저장합니다.</span>
+            </div>
+          </label>
+
+          <label class="radio-card">
+            <input type="radio" name="conflictAction" value="rename_remove_old" />
+            <div class="radio-card-content">
+              <strong>4. 다른 이름으로 저장 후 기존 파일 제거</strong>
+              <span>아래에 지정한 새 파일명으로 저장하면서 기존 파일은 Mods 폴더에서 제거합니다.</span>
+            </div>
+          </label>
+        </div>
+
+        <div id="conflictRenameBox" class="rename-box" hidden>
+          <span class="field-label">새로 저장할 파일 이름 (.package)</span>
+          <div id="conflictRenameInputs" class="rename-inputs"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="conflictCancelBtn" type="button" class="pill-btn pill-btn--ghost">취소</button>
+        <button id="conflictConfirmBtn" type="button" class="pill-btn pill-btn--energized">선택 방식으로 적용</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달 2: CC 항목 수정 모달 -->
+  <div id="editItemModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="editItemModalTitle">
+    <div class="modal-panel modal-panel--wide">
+      <div class="modal-header">
+        <h3 id="editItemModalTitle">CC 항목 정보 수정</h3>
+        <button id="editModalCloseBtn" type="button" class="icon-close-btn" aria-label="닫기">닫기</button>
+      </div>
+      <form id="editItemForm" novalidate>
+        <input id="editItemId" type="hidden" />
+        <div class="modal-body">
+          <div class="form-grid form-grid--modal">
+            <label class="field">
+              <span class="field-label">CC 이름 <strong class="req">*</strong></span>
+              <input id="editCcName" type="text" required />
+            </label>
+
+            <label class="field">
+              <span class="field-label">제작자 <strong class="req">*</strong></span>
+              <input id="editCreatorName" type="text" required />
+            </label>
+
+            <label class="field">
+              <span class="field-label">유형</span>
+              <select id="editCcCategory">
+                <option value="hair">헤어 (Hair)</option>
+                <option value="clothes">의상 (Clothes)</option>
+                <option value="makeup">메이크업 (Makeup)</option>
+                <option value="skin">스킨 (Skin)</option>
+                <option value="preset">프리셋 (Preset)</option>
+                <option value="accessory">액세서리 (Accessory)</option>
+                <option value="pose">포즈 (Pose)</option>
+                <option value="furniture">가구 (Furniture)</option>
+                <option value="build">건축 (Build)</option>
+                <option value="etc">기타 (Etc)</option>
+              </select>
+            </label>
+
+            <div class="field">
+              <label for="editSubFolder" class="field-label">하위 폴더 (최대 5단계)</label>
+              <div class="input-with-btn">
+                <input id="editSubFolder" type="text" placeholder="예: Hair/SimCreator" />
+                <button id="editSelectSubFolderBtn" type="button" class="pill-btn pill-btn--ghost pill-btn--sm">폴더 찾기</button>
+              </div>
+            </div>
+
+            <div class="field field--wide">
+              <label for="editSourceUrl" class="field-label">배포글 URL <strong class="req">*</strong></label>
+              <div class="input-with-btn">
+                <input id="editSourceUrl" type="url" required />
+                <button id="editExtractMetaBtn" type="button" class="pill-btn pill-btn--inspired pill-btn--sm">정보 자동 채우기</button>
+              </div>
+            </div>
+
+            <label class="field field--wide">
+              <span class="field-label">다운로드 URL <strong class="req">*</strong></span>
+              <input id="editDownloadUrl" type="url" required />
+            </label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="editCancelBtn" type="button" class="pill-btn pill-btn--ghost">취소</button>
+          <button id="editSaveBtn" type="submit" class="pill-btn pill-btn--energized">변경사항 저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 모달 3: CC 항목 삭제 확인 모달 -->
+  <div id="deleteItemModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="deleteItemModalTitle">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="deleteItemModalTitle">CC 항목 삭제</h3>
+      </div>
+      <div class="modal-body">
+        <p id="deleteItemDesc" class="modal-desc"></p>
+        <div class="radio-card-list" role="radiogroup" aria-label="삭제 범위 선택">
+          <label class="radio-card">
+            <input type="radio" name="deleteMode" value="list_only" checked />
+            <div class="radio-card-content">
+              <strong>목록에서만 삭제 (Mods 폴더 파일 유지)</strong>
+              <span>프로그램의 등록 목록에서만 지우고, Mods 폴더에 설치된 .package 파일은 그대로 유지합니다.</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="deleteMode" value="backup_mods" />
+            <div class="radio-card-content">
+              <strong>Mods 폴더의 파일도 백업 폴더로 이동해 제거</strong>
+              <span>목록에서 삭제함과 동시에 Mods 폴더에 설치된 해당 파일을 data/backups/ 폴더로 빼서 게임에서 제거합니다.</span>
+            </div>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="deleteCancelBtn" type="button" class="pill-btn pill-btn--ghost">취소</button>
+        <button id="deleteConfirmBtn" type="button" class="pill-btn pill-btn--danger">삭제 실행</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달 4: 도메인 보안 규칙(화이트리스트·영구 차단) 관리 모달 -->
+  <div id="domainRulesModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="domainRulesModalTitle">
+    <div class="modal-panel modal-panel--wide">
+      <div class="modal-header">
+        <h3 id="domainRulesModalTitle">도메인 보안 규칙 관리</h3>
+        <button id="domainModalCloseBtn" type="button" class="icon-close-btn" aria-label="닫기">닫기</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          공식 배포 플랫폼과 CDN 외에 신뢰할 수 있는 제작자 개인 홈페이지 도메인을 추가할 수 있습니다.
+          단, 무단 유료 재배포 사이트 및 악성 광고 단축 주소 도메인은 영구 차단 목록에 내장되어 있어 허용 목록에 등록할 수 없습니다.
+        </p>
+
+        <form id="addDomainRuleForm" class="domain-add-form" novalidate>
+          <input id="newDomainInput" class="compact-input" type="text" placeholder="예: aroundthesims4.com" required />
+          <select id="newDomainRuleType" class="compact-select">
+            <option value="allow">허용 (화이트리스트)</option>
+            <option value="block">차단 (블랙리스트)</option>
+          </select>
+          <input id="newDomainNote" class="compact-input" type="text" placeholder="메모 (예: 제작자 공식 사이트)" />
+          <button type="submit" class="pill-btn pill-btn--energized pill-btn--sm">규칙 추가</button>
+        </form>
+
+        <div class="domain-list-wrap">
+          <div id="domainRulesList" class="domain-rules-list"></div>
+        </div>
+
+        <details class="system-blocked-box">
+          <summary>시스템 영구 차단 도메인 목록 보기 (해제 불가)</summary>
+          <div id="systemBlockedTags" class="tag-cloud"></div>
+        </details>
+      </div>
+      <div class="modal-footer">
+        <button id="domainCloseFooterBtn" type="button" class="pill-btn pill-btn--ghost">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달 5: 업적 현황 모달 -->
+  <div id="achievementsModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="achievementsModalTitle">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="achievementsModalTitle">수집 및 보안 업적 현황</h3>
+        <button id="achievementsModalCloseBtn" type="button" class="icon-close-btn" aria-label="닫기">닫기</button>
+      </div>
+      <div class="modal-body">
+        <p id="achievementsSummaryText" class="modal-desc"></p>
+        <div id="achievementsList" class="achievement-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="achievementsCloseFooterBtn" type="button" class="pill-btn pill-btn--ghost">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 실시간 상태 토스트 컨테이너 -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
