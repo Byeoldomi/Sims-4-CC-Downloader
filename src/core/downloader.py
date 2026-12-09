@@ -1,21 +1,25 @@
-"""Sims 4 CC Downloader의 격리 다운로드 엔진 모듈.
+"""Sims 4 CC Downloader의 격리 다운로드 및 파일 충돌 해결 엔진 모듈.
 
 모든 파일은 먼저 data/staging/ 임시 격리 폴더로 다운로드한 뒤,
-security.py의 1~3단계 보안 검증을 모두 통과한 파일만 지정된 Mods 폴더 또는
-사용자 지정 하위 폴더(sub_folder)로 안전하게 이동합니다.
-검증 실패 시 임시 파일을 즉시 삭제하고 cc_items 상태를 갱신하며,
-모든 성공·실패·보안 차단 내역을 data/logs/에 JSONL 형식으로 기록합니다.
+security.py의 1~3단계 보안 검증(.package 단독 허용, .ts4script 원천 차단)을 통과한 파일만
+지정된 Mods 폴더 또는 최대 5단계 이내의 하위 폴더(sub_folder)로 배치합니다.
+배치 경로에 동일 파일명이 이미 존재하면 4가지 사용자 선택 방식
+(백업 후 덮어쓰기, 완전 교체, 다른 이름으로 함께 저장, 다른 이름으로 저장 후 기존 파일 제거)으로
+안전하게 충돌을 처리하며, 모든 작업 내역을 data/logs/에 JSONL 형식으로 기록합니다.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any
+import threading
+from typing import Any, Iterator
 import unicodedata
 from urllib.parse import unquote, urljoin, urlparse
 import uuid
@@ -27,6 +31,10 @@ from src.core.security import (
     SecurityValidationError,
     SecurityValidator,
     UrlSecurityError,
+    detect_extension_by_magic,
+    is_disallowed_ip_address,
+    is_windows_reserved_filename,
+    validate_subfolder_relpath,
 )
 from src.storage.config import (
     AppConfig,
@@ -39,6 +47,24 @@ from src.storage.database import DatabaseManager
 # 리다이렉트 최대 허용 횟수 및 상태 코드
 MAX_REDIRECT_HOPS: int = 5
 REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+DEFAULT_USER_AGENT: str = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "Sims4CCDownloader/1.1"
+)
+
+# 동일 파일명 충돌 시 허용되는 4가지 사용자 선택 액션
+CONFLICT_BACKUP_OVERWRITE: str = "backup_overwrite"
+CONFLICT_REPLACE_OVERWRITE: str = "replace_overwrite"
+CONFLICT_RENAME_KEEP: str = "rename_keep"
+CONFLICT_RENAME_REMOVE_OLD: str = "rename_remove_old"
+VALID_CONFLICT_ACTIONS: frozenset[str] = frozenset(
+    {
+        CONFLICT_BACKUP_OVERWRITE,
+        CONFLICT_REPLACE_OVERWRITE,
+        CONFLICT_RENAME_KEEP,
+        CONFLICT_RENAME_REMOVE_OLD,
+    }
+)
 
 # 파일명 금지 문자 치환 패턴 (Windows 파일시스템 기준)
 INVALID_FILENAME_PATTERN: re.Pattern[str] = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -53,11 +79,16 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _sanitize_filename(raw_name: str, fallback: str = "downloaded_cc.package") -> str:
-    """원본 파일명에서 경로 구분자와 금지 문자를 제거하고 NFC 정규화를 적용합니다.
+def _utc_compact_timestamp() -> str:
+    """백업 파일명에 사용할 압축형 UTC 타임스탬프 문자열을 반환합니다."""
+    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+
+def _sanitize_filename(raw_name: str, fallback: str = "downloaded_cc") -> str:
+    """원본 파일명에서 경로 구분자·금지 문자·예약 장치명을 정리하고 NFC 정규화를 적용합니다.
 
     Args:
-        raw_name: HTTP 헤더 또는 URL에서 추출한 원본 파일명.
+        raw_name: HTTP 헤더, URL 또는 사용자 입력에서 받은 원본 파일명.
         fallback: 파일명이 비어 있을 때 사용할 기본 파일명.
 
     Returns:
@@ -66,13 +97,35 @@ def _sanitize_filename(raw_name: str, fallback: str = "downloaded_cc.package") -
     base_name: str = Path(unquote(raw_name)).name
     normalized: str = unicodedata.normalize("NFC", base_name).strip()
     cleaned: str = INVALID_FILENAME_PATTERN.sub("_", normalized).strip(". ")
-    return cleaned if cleaned else fallback
+    if not cleaned:
+        cleaned = fallback
+    if is_windows_reserved_filename(cleaned):
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def _ensure_package_filename(raw_name: str, default_stem: str = "custom_cc") -> str:
+    """사용자 지정 저장 파일명을 정규화하고 .package 확장자를 보장합니다.
+
+    Args:
+        raw_name: 사용자가 입력한 새 파일명.
+        default_stem: 이름이 비어 있을 때 사용할 기본 이름.
+
+    Returns:
+        .package 확장자가 보장된 안전한 파일명.
+    """
+    sanitized: str = _sanitize_filename(raw_name, fallback=f"{default_stem}.package")
+    if not sanitized.lower().endswith(".package"):
+        sanitized = f"{sanitized}.package"
+    if sanitized.lower() == ".package":
+        sanitized = f"{default_stem}.package"
+    return sanitized
 
 
 def _extract_filename_from_response(
     response: requests.Response,
     final_url: str,
-) -> str:
+) -> tuple[str, bool]:
     """HTTP 응답 헤더(Content-Disposition) 또는 최종 URL 경로에서 파일명을 추출합니다.
 
     Args:
@@ -80,35 +133,44 @@ def _extract_filename_from_response(
         final_url: 리다이렉트 추적 완료 후의 최종 목적지 URL.
 
     Returns:
-        정규화되고 안전한 파일명 문자열.
+        (정규화된 파일명, 원본에 명시적 확장자가 있었는지 여부) 튜플.
     """
     content_disposition: str = response.headers.get("Content-Disposition", "")
     if content_disposition:
-        # RFC 5987 filename*=UTF-8''... 우선 탐색
         utf8_match = re.search(
             r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)", content_disposition
         )
         if utf8_match:
-            return _sanitize_filename(utf8_match.group(1).strip().strip('"'))
+            candidate: str = _sanitize_filename(
+                utf8_match.group(1).strip().strip('"'), fallback="downloaded_cc"
+            )
+            return candidate, bool(Path(candidate).suffix)
 
         plain_match = re.search(r'filename\s*=\s*"?([^";]+)"?', content_disposition)
         if plain_match:
-            return _sanitize_filename(plain_match.group(1).strip())
+            candidate = _sanitize_filename(
+                plain_match.group(1).strip(), fallback="downloaded_cc"
+            )
+            return candidate, bool(Path(candidate).suffix)
 
     url_path: str = urlparse(final_url).path
     url_filename: str = Path(unquote(url_path)).name
-    return _sanitize_filename(url_filename)
+    if url_filename:
+        candidate = _sanitize_filename(url_filename, fallback="downloaded_cc")
+        return candidate, bool(Path(candidate).suffix)
+
+    return "downloaded_cc", False
 
 
 def _unique_destination_path(target_dir: Path, filename: str) -> Path:
-    """목적지 폴더에 동일 파일명이 이미 있으면 덮어쓰지 않도록 고유 경로를 생성합니다.
+    """목적지 폴더에 동일 파일명이 이미 있으면 충돌하지 않는 번호 부착 경로를 생성합니다.
 
     Args:
         target_dir: 최종 배치 대상 디렉터리 경로.
-        filename: 배치할 파일명.
+        filename: 기준 파일명.
 
     Returns:
-        기존 파일과 충돌하지 않는 최종 경로.
+        기존 파일과 충돌하지 않는 고유 경로.
     """
     candidate: Path = target_dir / filename
     if not candidate.exists():
@@ -122,6 +184,61 @@ def _unique_destination_path(target_dir: Path, filename: str) -> Path:
         if not numbered.exists():
             return numbered
         counter += 1
+
+
+def _atomic_cross_drive_replace(src_file: Path, dest_file: Path) -> None:
+    """다른 드라이브 간 이동에서도 안전하게 동작하도록 대상 폴더 내 임시 파일을 거쳐 원자적 교체합니다.
+
+    Args:
+        src_file: 격리 검증이 완료된 원본 파일 경로.
+        dest_file: 최종 배치(또는 교체)할 대상 파일 경로.
+    """
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    temp_sibling: Path = (
+        dest_file.parent / f".cc_tmp_{uuid.uuid4().hex[:8]}_{dest_file.name}"
+    )
+    try:
+        shutil.move(str(src_file), str(temp_sibling))
+        os.replace(str(temp_sibling), str(dest_file))
+    except Exception:
+        if temp_sibling.exists():
+            try:
+                temp_sibling.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _verify_connected_peer_ip(response: requests.Response) -> None:
+    """연결된 소켓의 실제 원격 IP가 사설망·루프백 대역인지 추가 검증합니다.
+
+    DNS 조회 직후 IP가 바뀌는 TOCTOU(검증 시점-사용 시점 불일치) DNS 리바인딩을 방어합니다.
+
+    Args:
+        response: stream=True 상태의 HTTP 응답 객체.
+
+    Raises:
+        UrlSecurityError: 실제 연결된 원격 소켓 IP가 사설망·예약 대역인 경우.
+    """
+    try:
+        raw_obj: Any = getattr(response, "raw", None)
+        conn_obj: Any = getattr(raw_obj, "_connection", None)
+        sock_obj: Any = getattr(conn_obj, "sock", None)
+        if sock_obj is None and hasattr(raw_obj, "connection"):
+            sock_obj = getattr(raw_obj.connection, "sock", None)
+        if sock_obj is not None and hasattr(sock_obj, "getpeername"):
+            peer = sock_obj.getpeername()
+            if isinstance(peer, tuple) and len(peer) >= 1:
+                peer_ip: str = str(peer[0])
+                if is_disallowed_ip_address(peer_ip):
+                    raise UrlSecurityError(
+                        f"보안 차단: 실제 연결된 서버 IP({peer_ip})가 내부 사설망 또는 예약 주소입니다."
+                    )
+    except UrlSecurityError:
+        raise
+    except Exception:
+        # 모의(Mock) 응답 객체 등 소켓 속성이 없는 경우 무시
+        pass
 
 
 def _cleanup_staging_job_dir(job_dir: Path, staging_root: Path) -> None:
@@ -145,38 +262,73 @@ def _cleanup_staging_job_dir(job_dir: Path, staging_root: Path) -> None:
 
 
 @dataclass(frozen=True)
+class PendingConflictJob:
+    """사용자 충돌 해결 선택을 대기 중인 격리 검증 완료 작업 정보.
+
+    Attributes:
+        token: 충돌 해결 요청 식별용 고유 토큰.
+        item_id: 대상 CC 항목 ID.
+        download_url: 원본 다운로드 URL.
+        final_url: 최종 다운로드 URL.
+        job_dir: 검증 완료된 파일이 보관 중인 격리 폴더 경로.
+        target_dir: 최종 배치될 Mods(또는 하위) 폴더 경로.
+        staged_files: 배치 대기 중인 (격리 파일 경로, 정규화된 기본 파일명) 목록.
+        conflicts: 충돌이 감지된 파일의 원본명 및 추천 새 이름 정보 목록.
+        file_hash: 다운로드 파일의 SHA-256 해시.
+        is_duplicate: 타 항목과 동일 해시 중복 여부.
+    """
+
+    token: str
+    item_id: int
+    download_url: str
+    final_url: str | None
+    job_dir: Path
+    target_dir: Path
+    staged_files: list[tuple[Path, str]]
+    conflicts: list[dict[str, str]]
+    file_hash: str
+    is_duplicate: bool
+
+
+@dataclass(frozen=True)
 class DownloadResult:
     """단일 CC 항목의 다운로드 및 보안 검증 처리 결과를 담는 불변 데이터클래스.
 
     Attributes:
         item_id: 처리 대상 CC 항목의 데이터베이스 ID.
-        status: 최종 상태 ('completed', 'blocked', 'failed').
+        status: 최종 상태 ('completed', 'conflict', 'blocked', 'failed').
         message: 사용자에게 표시할 결과 요약 메시지.
         saved_files: 최종적으로 Mods 폴더에 배치된 파일 경로 리스트.
+        backed_up_files: 백업 폴더(data/backups/)로 이동 보관된 기존 파일 경로 리스트.
         file_hash: 검증 완료된 다운로드 파일의 SHA-256 해시.
         is_duplicate: 기존 DB에 동일 해시 파일이 이미 존재했는지 여부.
         final_url: 리다이렉트 완료 후 최종 다운로드 URL.
-        stage: 차단 또는 실패가 발생한 단계 이름.
+        stage: 차단, 충돌 또는 실패가 발생한 단계 이름.
+        conflict_token: status=='conflict'일 때 사용자 선택 후 재개하기 위한 토큰.
+        conflicts: 충돌이 발생한 파일 정보 딕셔너리 리스트.
     """
 
     item_id: int
     status: str
     message: str
     saved_files: list[Path] = field(default_factory=list)
+    backed_up_files: list[Path] = field(default_factory=list)
     file_hash: str | None = None
     is_duplicate: bool = False
     final_url: str | None = None
     stage: str = "completed"
+    conflict_token: str | None = None
+    conflicts: list[dict[str, str]] = field(default_factory=list)
 
 
 class DownloadEngine:
-    """임시 격리 다운로드, 3중 보안 검증, 최종 배치 및 JSONL 로깅을 총괄하는 엔진.
+    """임시 격리 다운로드, 3중 보안 검증, 파일 충돌 처리 및 JSONL 로깅을 총괄하는 엔진.
 
     Attributes:
         db: 데이터베이스 매니저 인스턴스.
         validator: 3중 보안 검증기 인스턴스.
         config: 애플리케이션 경로 및 제한 설정 객체.
-        session: HTTP 요청에 사용할 requests.Session 객체.
+        verify_dns: 네트워크 요청 전 DNS 사설망 IP 검증 활성화 여부.
     """
 
     def __init__(
@@ -185,6 +337,7 @@ class DownloadEngine:
         validator: SecurityValidator | None = None,
         config: AppConfig | None = None,
         session: requests.Session | None = None,
+        verify_dns: bool = True,
     ) -> None:
         """격리 다운로드 엔진을 초기화하고 필수 데이터 디렉터리를 보장합니다.
 
@@ -192,17 +345,33 @@ class DownloadEngine:
             db: DatabaseManager 인스턴스.
             validator: 사용할 SecurityValidator. 생략 시 기본 검증기를 생성합니다.
             config: 사용할 AppConfig. 생략 시 기본 설정을 사용합니다.
-            session: HTTP 통신용 requests.Session. 테스트 시 모의 세션 주입 가능.
+            session: 테스트용 고정 requests.Session (생략 시 요청마다 스레드 안전 독립 세션 생성).
+            verify_dns: DNS 사설망 IP 차단 검증 수행 여부 (기본 True).
         """
         self.db: DatabaseManager = db
         self.validator: SecurityValidator = (
             validator if validator is not None else SecurityValidator(db)
         )
         self.config: AppConfig = config if config is not None else get_default_config()
-        self.session: requests.Session = (
-            session if session is not None else requests.Session()
-        )
+        self._injected_session: requests.Session | None = session
+        self.verify_dns: bool = verify_dns
+        self._lock: threading.Lock = threading.Lock()
+        self._pending_conflicts: dict[str, PendingConflictJob] = {}
         ensure_data_directories(self.config)
+
+    @contextmanager
+    def _acquire_http_session(self) -> Iterator[requests.Session]:
+        """다중 스레드 동시 다운로드 시 충돌하지 않도록 독립 HTTP 세션을 제공합니다."""
+        if self._injected_session is not None:
+            yield self._injected_session
+            return
+
+        local_session: requests.Session = requests.Session()
+        local_session.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+        try:
+            yield local_session
+        finally:
+            local_session.close()
 
     def _write_jsonl_log(self, payload: dict[str, Any]) -> Path:
         """다운로드 및 보안 검증 결과를 일자별 JSONL 로그 파일에 UTF-8로 추가 기록합니다.
@@ -218,22 +387,19 @@ class DownloadEngine:
         log_file: Path = self.config.logs_dir / f"download_{today_str}.jsonl"
 
         record: dict[str, Any] = {"timestamp": _utc_now_iso(), **payload}
-        with log_file.open("a", encoding="utf-8") as file_obj:
-            file_obj.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with self._lock:
+            with log_file.open("a", encoding="utf-8") as file_obj:
+                file_obj.write(json.dumps(record, ensure_ascii=False) + "\n")
         return log_file
 
-    def _resolve_target_directory(self, sub_folder: str) -> Path:
-        """설정된 Mods 폴더와 사용자 지정 하위 폴더를 안전하게 결합하여 반환합니다.
-
-        Args:
-            sub_folder: Mods 폴더 내부의 상대 하위 폴더 경로.
+    def _get_mods_root(self) -> Path:
+        """설정된 심즈 4 기본 Mods 폴더 경로를 검증하여 반환합니다.
 
         Returns:
-            경로 탈출 검증이 완료된 최종 배치 디렉터리 경로.
+            존재가 확인된 Mods 루트 폴더 Path.
 
         Raises:
             ValueError: Mods 폴더가 미설정되었거나 존재하지 않는 경우.
-            SecurityValidationError: sub_folder가 Mods 폴더 상위로 탈출하려는 경우.
         """
         mods_path_str: str = self.db.get_mods_folder_path().strip()
         if not mods_path_str:
@@ -244,36 +410,133 @@ class DownloadEngine:
             raise ValueError(
                 f"설정된 Mods 폴더 경로가 존재하지 않습니다: {mods_root}"
             )
+        return mods_root
 
-        cleaned_sub: str = unicodedata.normalize("NFC", sub_folder).strip()
-        if not cleaned_sub:
+    def _resolve_target_directory(
+        self,
+        sub_folder: str,
+        *,
+        create: bool = True,
+    ) -> Path:
+        """설정된 Mods 폴더와 최대 5단계 이내의 하위 폴더를 안전하게 결합합니다.
+
+        Args:
+            sub_folder: Mods 폴더 내부의 상대 하위 폴더 경로.
+            create: 대상 폴더가 없을 때 자동 생성할지 여부.
+
+        Returns:
+            경로 탈출 및 5단계 깊이 검증이 완료된 최종 배치 디렉터리 경로.
+
+        Raises:
+            ValueError: Mods 폴더가 미설정되었거나 존재하지 않는 경우.
+            SecurityValidationError: 하위 폴더가 5단계를 초과하거나 Mods 범위를 벗어나는 경우.
+        """
+        mods_root: Path = self._get_mods_root()
+        validated_sub: str = validate_subfolder_relpath(
+            sub_folder,
+            max_depth=self.config.max_subfolder_depth,
+        )
+        if not validated_sub:
             return mods_root
 
-        normalized_sub: str = cleaned_sub.replace("\\", "/")
-        if normalized_sub.startswith("/") or (
-            len(normalized_sub) >= 2 and normalized_sub[1] == ":"
-        ):
-            raise SecurityValidationError(
-                reason=f"하위 폴더에 절대 경로를 지정할 수 없습니다: {sub_folder}",
-                stage="target_path",
-            )
-
-        target_dir: Path = (mods_root / normalized_sub).resolve()
+        target_dir: Path = (mods_root / validated_sub).resolve()
         if not target_dir.is_relative_to(mods_root):
             raise SecurityValidationError(
                 reason=f"하위 폴더 경로가 Mods 폴더 범위를 벗어납니다: {sub_folder}",
                 stage="target_path",
             )
 
-        target_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            target_dir.mkdir(parents=True, exist_ok=True)
         return target_dir
+
+    def _move_existing_file_to_backup(
+        self,
+        existing_file: Path,
+        item_id: int,
+        prefix: str = "overwrite",
+    ) -> Path:
+        """기존 Mods 내 .package 파일을 data/backups/ 폴더로 충돌 없이 이동 보관합니다.
+
+        Args:
+            existing_file: Mods 폴더 내에 존재하는 기존 파일 경로.
+            item_id: 연관된 CC 항목 ID.
+            prefix: 백업 사유 접두사 ('overwrite' 또는 'removed').
+
+        Returns:
+            data/backups/ 내부에 저장된 최종 백업 파일 경로.
+        """
+        self.config.backups_dir.mkdir(parents=True, exist_ok=True)
+        stamp: str = _utc_compact_timestamp()
+        backup_name: str = f"{prefix}_{stamp}_item{item_id}_{existing_file.name}"
+        backup_dest: Path = _unique_destination_path(
+            self.config.backups_dir, backup_name
+        )
+        shutil.move(str(existing_file), str(backup_dest))
+        return backup_dest
+
+    def backup_installed_item_files(self, item: dict[str, Any]) -> list[Path]:
+        """CC 항목 삭제 시 Mods 폴더에 설치되어 있던 해당 .package 파일을 백업 폴더로 이동합니다.
+
+        Args:
+            item: 데이터베이스에서 조회한 CC 항목 딕셔너리.
+
+        Returns:
+            data/backups/ 폴더로 이동된 파일 경로 리스트.
+        """
+        raw_file_names: str = str(item.get("file_name") or "").strip()
+        if not raw_file_names:
+            return []
+
+        try:
+            mods_root: Path = self._get_mods_root()
+            target_dir: Path = self._resolve_target_directory(
+                str(item.get("sub_folder") or ""),
+                create=False,
+            )
+        except (ValueError, SecurityValidationError):
+            return []
+
+        if not target_dir.exists():
+            return []
+
+        item_id: int = int(item["id"])
+        moved_backups: list[Path] = []
+        for part in raw_file_names.split(","):
+            candidate_name: str = _sanitize_filename(part.strip(), fallback="")
+            if not candidate_name or not candidate_name.lower().endswith(".package"):
+                continue
+            installed_path: Path = (target_dir / candidate_name).resolve()
+            if (
+                installed_path.is_file()
+                and installed_path.is_relative_to(mods_root)
+            ):
+                backup_path: Path = self._move_existing_file_to_backup(
+                    installed_path,
+                    item_id=item_id,
+                    prefix="removed",
+                )
+                moved_backups.append(backup_path)
+
+        if moved_backups:
+            self._write_jsonl_log(
+                {
+                    "event": "item_files_backed_up_on_delete",
+                    "item_id": item_id,
+                    "backed_up_files": [str(p) for p in moved_backups],
+                }
+            )
+        return moved_backups
 
     def _download_with_redirect_validation(
         self,
         url: str,
         job_dir: Path,
     ) -> tuple[Path, str]:
-        """리다이렉트 전 구간과 최종 URL을 검증하며 격리 폴더로 스트리밍 다운로드합니다.
+        """리다이렉트 전 구간·DNS IP를 검증하며 격리 폴더로 스트리밍 다운로드합니다.
+
+        응답 헤더나 URL에 확장자가 없는 경우, 다운로드된 격리 파일의 매직 넘버(DBPF/PK)를
+        확인하여 .package 또는 .zip 확장자를 안전하게 보정합니다.
 
         Args:
             url: 최초 다운로드 URL.
@@ -283,82 +546,327 @@ class DownloadEngine:
             (격리 폴더에 저장된 파일 경로, 최종 목적지 URL) 튜플.
 
         Raises:
-            UrlSecurityError: 최초 URL 또는 리다이렉트 목적지가 보안 정책을 위반한 경우.
+            UrlSecurityError: URL, 리다이렉트 목적지 또는 서버 IP가 보안 정책을 위반한 경우.
             requests.RequestException: HTTP 통신 실패 시.
             SecurityValidationError: 다운로드 크기가 최대 허용 용량을 초과한 경우.
         """
-        current_url: str = self.validator.validate_url(url)
+        current_url: str = self.validator.validate_url(
+            url, verify_dns=self.verify_dns
+        )
         visited_urls: list[str] = [current_url]
-
         max_download_bytes: int = self.db.get_max_zip_size_mb() * BYTES_PER_MEGABYTE
-        response: requests.Response | None = None
 
-        for _ in range(MAX_REDIRECT_HOPS + 1):
-            response = self.session.get(
-                current_url,
-                stream=True,
-                timeout=self.config.request_timeout_seconds,
-                allow_redirects=False,
-            )
+        with self._acquire_http_session() as session:
+            response: requests.Response | None = None
+            for _ in range(MAX_REDIRECT_HOPS + 1):
+                response = session.get(
+                    current_url,
+                    stream=True,
+                    timeout=self.config.request_timeout_seconds,
+                    allow_redirects=False,
+                )
+                if self.verify_dns:
+                    try:
+                        _verify_connected_peer_ip(response)
+                    except Exception:
+                        response.close()
+                        raise
 
-            if response.status_code in REDIRECT_STATUS_CODES:
-                location: str | None = response.headers.get("Location")
-                response.close()
-                if not location:
-                    raise UrlSecurityError(
-                        "리다이렉트 응답에 이동할 Location 헤더가 누락되었습니다."
+                if response.status_code in REDIRECT_STATUS_CODES:
+                    location: str | None = response.headers.get("Location")
+                    response.close()
+                    if not location:
+                        raise UrlSecurityError(
+                            "리다이렉트 응답에 이동할 Location 헤더가 누락되었습니다."
+                        )
+                    next_url: str = urljoin(current_url, location.strip())
+                    current_url = self.validator.validate_url(
+                        next_url, verify_dns=self.verify_dns
                     )
-                next_url: str = urljoin(current_url, location.strip())
-                current_url = self.validator.validate_url(next_url)
-                visited_urls.append(current_url)
+                    visited_urls.append(current_url)
+                    continue
+
+                break
+            else:
+                raise UrlSecurityError(
+                    f"리다이렉트 허용 횟수({MAX_REDIRECT_HOPS}회)를 초과했습니다."
+                )
+
+            assert response is not None
+            try:
+                response.raise_for_status()
+                final_url: str = self.validator.validate_redirect_chain(
+                    visited_urls, verify_dns=self.verify_dns
+                )
+                filename, has_explicit_ext = _extract_filename_from_response(
+                    response, final_url
+                )
+                staged_file: Path = job_dir / filename
+
+                downloaded_bytes: int = 0
+                with staged_file.open("wb") as file_obj:
+                    for chunk in response.iter_content(
+                        chunk_size=self.config.download_chunk_size_bytes
+                    ):
+                        if not chunk:
+                            continue
+                        downloaded_bytes += len(chunk)
+                        if downloaded_bytes > max_download_bytes:
+                            file_obj.close()
+                            if staged_file.exists():
+                                staged_file.unlink()
+                            raise SecurityValidationError(
+                                reason=(
+                                    f"다운로드 파일 크기가 허용 제한"
+                                    f"({self.db.get_max_zip_size_mb()}MB)을 초과했습니다."
+                                ),
+                                stage="download_size",
+                            )
+                        file_obj.write(chunk)
+
+                # URL 및 헤더에 확장자가 전혀 없었던 경우에만 매직 넘버 기반 확장자 보정
+                if not has_explicit_ext:
+                    detected_ext: str | None = detect_extension_by_magic(staged_file)
+                    if detected_ext is not None:
+                        corrected_file: Path = job_dir / f"{staged_file.name}{detected_ext}"
+                        staged_file.rename(corrected_file)
+                        staged_file = corrected_file
+
+                return staged_file, final_url
+            finally:
+                response.close()
+
+    def _deploy_staged_files(
+        self,
+        *,
+        item_id: int,
+        download_url: str,
+        final_url: str | None,
+        target_dir: Path,
+        staged_files: list[tuple[Path, str]],
+        file_hash: str,
+        is_duplicate: bool,
+        conflict_action: str | None = None,
+        custom_names: dict[str, str] | None = None,
+    ) -> DownloadResult:
+        """검증된 격리 파일들을 선택된 충돌 정책에 맞춰 Mods 대상 폴더로 배치합니다."""
+        mods_root: Path = self._get_mods_root()
+        effective_custom_names: dict[str, str] = custom_names or {}
+        saved_files: list[Path] = []
+        backed_up_files: list[Path] = []
+
+        for verified_file, base_safe_name in staged_files:
+            existing_dest: Path = (target_dir / base_safe_name).resolve()
+            has_conflict: bool = existing_dest.exists()
+
+            if not has_conflict:
+                _atomic_cross_drive_replace(verified_file, existing_dest)
+                saved_files.append(existing_dest)
                 continue
 
-            break
-        else:
-            raise UrlSecurityError(
-                f"리다이렉트 허용 횟수({MAX_REDIRECT_HOPS}회)를 초과했습니다."
+            action: str = conflict_action or CONFLICT_BACKUP_OVERWRITE
+
+            if action == CONFLICT_BACKUP_OVERWRITE:
+                backup_path: Path = self._move_existing_file_to_backup(
+                    existing_dest, item_id=item_id, prefix="overwrite"
+                )
+                backed_up_files.append(backup_path)
+                _atomic_cross_drive_replace(verified_file, existing_dest)
+                saved_files.append(existing_dest)
+
+            elif action == CONFLICT_REPLACE_OVERWRITE:
+                _atomic_cross_drive_replace(verified_file, existing_dest)
+                saved_files.append(existing_dest)
+
+            elif action in {CONFLICT_RENAME_KEEP, CONFLICT_RENAME_REMOVE_OLD}:
+                requested_raw: str = effective_custom_names.get(base_safe_name, "").strip()
+                if requested_raw:
+                    desired_name: str = _ensure_package_filename(
+                        requested_raw, default_stem=Path(base_safe_name).stem
+                    )
+                else:
+                    desired_name = _unique_destination_path(
+                        target_dir, base_safe_name
+                    ).name
+
+                if action == CONFLICT_RENAME_KEEP:
+                    # 기존 파일을 보존해야 하므로 새 이름도 겹치면 안전하게 고유 번호 부여
+                    final_dest: Path = _unique_destination_path(
+                        target_dir, desired_name
+                    ).resolve()
+                    _atomic_cross_drive_replace(verified_file, final_dest)
+                    saved_files.append(final_dest)
+                else:
+                    # 새 이름으로 저장한 뒤 기존 충돌 파일 제거
+                    candidate_dest: Path = (target_dir / desired_name).resolve()
+                    if candidate_dest != existing_dest and candidate_dest.exists():
+                        candidate_dest = _unique_destination_path(
+                            target_dir, desired_name
+                        ).resolve()
+                    _atomic_cross_drive_replace(verified_file, candidate_dest)
+                    if (
+                        existing_dest != candidate_dest
+                        and existing_dest.is_file()
+                        and existing_dest.is_relative_to(mods_root)
+                    ):
+                        existing_dest.unlink()
+                    saved_files.append(candidate_dest)
+
+            else:
+                raise ValueError(f"지원하지 않는 파일 충돌 처리 방식입니다: {action}")
+
+        saved_names_summary: str = ", ".join(path.name for path in saved_files)
+        self.db.update_cc_item_status(
+            item_id=item_id,
+            status="completed",
+            file_name=saved_names_summary,
+            file_hash=file_hash,
+        )
+
+        success_msg: str = f"다운로드 및 보안 검증 완료 ({len(saved_files)}개 파일 배치)"
+        if backed_up_files:
+            success_msg += f" [기존 파일 {len(backed_up_files)}개 백업 보관]"
+        if is_duplicate:
+            success_msg += " [참고: 다른 항목과 동일 SHA-256 해시]"
+
+        self._write_jsonl_log(
+            {
+                "event": "download_completed",
+                "item_id": item_id,
+                "download_url": download_url,
+                "final_url": final_url,
+                "status": "completed",
+                "stage": "completed",
+                "conflict_action": conflict_action,
+                "file_hash": file_hash,
+                "is_duplicate": is_duplicate,
+                "saved_files": [str(path) for path in saved_files],
+                "backed_up_files": [str(path) for path in backed_up_files],
+                "reason": success_msg,
+            }
+        )
+
+        return DownloadResult(
+            item_id=item_id,
+            status="completed",
+            message=success_msg,
+            saved_files=saved_files,
+            backed_up_files=backed_up_files,
+            file_hash=file_hash,
+            is_duplicate=is_duplicate,
+            final_url=final_url,
+            stage="completed",
+        )
+
+    def resolve_conflict(
+        self,
+        conflict_token: str,
+        action: str,
+        custom_names: dict[str, str] | None = None,
+    ) -> DownloadResult:
+        """대기 중인 동일 파일명 충돌 작업에 대해 사용자의 4가지 선택 중 하나를 적용해 완료합니다.
+
+        Args:
+            conflict_token: download_item이 반환한 충돌 대기 토큰.
+            action: 'backup_overwrite', 'replace_overwrite', 'rename_keep', 'rename_remove_old' 중 하나.
+            custom_names: {원본 파일명: 사용자가 입력한 새 파일명} 매핑 딕셔너리 (선택).
+
+        Returns:
+            최종 배치 완료 또는 실패 결과를 담은 DownloadResult 객체.
+        """
+        cleaned_action: str = (action or "").strip()
+        if cleaned_action not in VALID_CONFLICT_ACTIONS:
+            return DownloadResult(
+                item_id=0,
+                status="failed",
+                message=f"유효하지 않은 충돌 해결 선택지입니다: {action}",
+                stage="conflict",
             )
 
-        assert response is not None
+        with self._lock:
+            pending: PendingConflictJob | None = self._pending_conflicts.pop(
+                conflict_token, None
+            )
+
+        if pending is None:
+            return DownloadResult(
+                item_id=0,
+                status="failed",
+                message="충돌 대기 시간이 만료되었거나 이미 처리된 다운로드 작업입니다.",
+                stage="conflict",
+            )
+
         try:
-            response.raise_for_status()
-            final_url: str = self.validator.validate_redirect_chain(visited_urls)
-            filename: str = _extract_filename_from_response(response, final_url)
-            staged_file: Path = job_dir / filename
-
-            downloaded_bytes: int = 0
-            with staged_file.open("wb") as file_obj:
-                for chunk in response.iter_content(
-                    chunk_size=self.config.download_chunk_size_bytes
-                ):
-                    if not chunk:
-                        continue
-                    downloaded_bytes += len(chunk)
-                    if downloaded_bytes > max_download_bytes:
-                        file_obj.close()
-                        if staged_file.exists():
-                            staged_file.unlink()
-                        raise SecurityValidationError(
-                            reason=(
-                                f"다운로드 파일 크기가 허용 제한"
-                                f"({self.db.get_max_zip_size_mb()}MB)을 초과했습니다."
-                            ),
-                            stage="download_size",
-                        )
-                    file_obj.write(chunk)
-
-            return staged_file, final_url
+            return self._deploy_staged_files(
+                item_id=pending.item_id,
+                download_url=pending.download_url,
+                final_url=pending.final_url,
+                target_dir=pending.target_dir,
+                staged_files=pending.staged_files,
+                file_hash=pending.file_hash,
+                is_duplicate=pending.is_duplicate,
+                conflict_action=cleaned_action,
+                custom_names=custom_names,
+            )
+        except Exception as err:
+            self.db.update_cc_item_status(item_id=pending.item_id, status="failed")
+            error_msg: str = str(err) or type(err).__name__
+            self._write_jsonl_log(
+                {
+                    "event": "conflict_resolution_failed",
+                    "item_id": pending.item_id,
+                    "status": "failed",
+                    "stage": "conflict",
+                    "reason": error_msg,
+                }
+            )
+            return DownloadResult(
+                item_id=pending.item_id,
+                status="failed",
+                message=error_msg,
+                final_url=pending.final_url,
+                stage="conflict",
+            )
         finally:
-            response.close()
+            _cleanup_staging_job_dir(pending.job_dir, self.config.staging_dir)
 
-    def download_item(self, item_id: int) -> DownloadResult:
-        """등록된 CC 항목 1건을 격리 다운로드·3중 보안 검증 후 최종 폴더로 이동합니다.
+    def cancel_conflict(self, conflict_token: str) -> bool:
+        """사용자가 파일 충돌 선택 모달을 취소했을 때 격리 폴더를 정리하고 대기 작업을 해제합니다.
+
+        Args:
+            conflict_token: 취소할 충돌 대기 토큰.
+
+        Returns:
+            취소 및 정리가 수행되었으면 True, 해당 토큰이 없으면 False.
+        """
+        with self._lock:
+            pending: PendingConflictJob | None = self._pending_conflicts.pop(
+                conflict_token, None
+            )
+        if pending is None:
+            return False
+
+        _cleanup_staging_job_dir(pending.job_dir, self.config.staging_dir)
+        return True
+
+    def download_item(
+        self,
+        item_id: int,
+        conflict_action: str | None = None,
+        custom_names: dict[str, str] | None = None,
+    ) -> DownloadResult:
+        """등록된 CC 항목 1건을 격리 다운로드·3중 보안 검증 후 최종 폴더로 배치합니다.
+
+        conflict_action이 지정되지 않은 상태에서 Mods 대상 폴더에 동일 이름의 파일이 있으면
+        즉시 덮어쓰지 않고 status='conflict'와 conflict_token을 반환하여 사용자 선택을 요청합니다.
 
         Args:
             item_id: 다운로드할 cc_items 테이블의 항목 ID.
+            conflict_action: 사전 지정된 파일 충돌 처리 방식 (생략 시 충돌 감지 후 사용자에게 질의).
+            custom_names: 다른 이름으로 저장 시 사용할 파일명 매핑 (선택).
 
         Returns:
-            처리 상태, 최종 저장 파일 목록, 해시, 메시지를 담은 DownloadResult 객체.
+            처리 상태, 최종 저장 파일 목록, 해시, 충돌 정보를 담은 DownloadResult 객체.
         """
         item: dict[str, Any] | None = self.db.get_cc_item_by_id(item_id)
         if item is None:
@@ -379,12 +887,17 @@ class DownloadEngine:
                 stage="lookup",
             )
 
+        previous_status: str = str(item.get("status") or "pending")
+        if previous_status == "downloading":
+            previous_status = "pending"
+
         download_url: str = str(item["download_url"])
         sub_folder: str = str(item.get("sub_folder") or "")
         job_dir: Path = (
             self.config.staging_dir / f"job_{item_id}_{uuid.uuid4().hex[:8]}"
         )
         final_url: str | None = None
+        keep_staging_for_conflict: bool = False
 
         self.db.update_cc_item_status(item_id, "downloading")
 
@@ -392,21 +905,22 @@ class DownloadEngine:
             target_dir: Path = self._resolve_target_directory(sub_folder)
             job_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1단계: URL/리다이렉트 검증 및 임시 격리 폴더 다운로드
+            # 1단계: URL/리다이렉트/DNS 검증 및 임시 격리 폴더 다운로드
             staged_file, final_url = self._download_with_redirect_validation(
                 url=download_url,
                 job_dir=job_dir,
             )
 
-            # 2단계: 확장자, 매직 넘버, SHA-256 해시 및 중복 여부 검증
+            # 2단계: 확장자(.package/.zip), 매직 넘버, SHA-256 해시 및 타 항목 중복 여부 검증
             integrity: FileIntegrityResult = self.validator.validate_file_integrity(
                 staged_file,
                 allow_archive=True,
                 check_duplicate=True,
                 delete_on_fail=True,
+                exclude_item_id=item_id,
             )
 
-            # 3단계: .zip인 경우 Zip Slip/Zip Bomb 방어하며 격리 폴더 내부에 해제
+            # 3단계: .zip인 경우 Zip Slip/Zip Bomb/.ts4script 차단하며 격리 폴더 내부에 해제
             files_to_deploy: list[Path]
             if integrity.extension == ".zip":
                 extract_dir: Path = job_dir / "extracted"
@@ -416,57 +930,85 @@ class DownloadEngine:
                 )
                 if not files_to_deploy:
                     raise ValueError(
-                        "ZIP 압축 파일 내부에 허용된 심즈 4 CC(.package, .ts4script) 파일이 없습니다."
+                        "ZIP 압축 파일 내부에 허용된 심즈 4 CC(.package) 파일이 없습니다."
                     )
             else:
                 files_to_deploy = [staged_file]
 
-            # 검증을 모두 통과한 파일만 최종 Mods(또는 하위) 폴더로 이동
-            saved_files: list[Path] = []
+            # 동일 압축 파일 내 파일명 중복 방지를 위해 배치 후보 이름 정규화
+            staged_pairs: list[tuple[Path, str]] = []
+            seen_names_in_pack: set[str] = set()
             for verified_file in files_to_deploy:
-                safe_name: str = _sanitize_filename(verified_file.name)
-                dest_path: Path = _unique_destination_path(target_dir, safe_name)
-                shutil.move(str(verified_file), str(dest_path))
-                saved_files.append(dest_path)
+                safe_name: str = _ensure_package_filename(verified_file.name)
+                lower_key: str = safe_name.lower()
+                if lower_key in seen_names_in_pack:
+                    stem: str = Path(safe_name).stem
+                    idx: int = 1
+                    while f"{stem}_{idx}.package".lower() in seen_names_in_pack:
+                        idx += 1
+                    safe_name = f"{stem}_{idx}.package"
+                    lower_key = safe_name.lower()
+                seen_names_in_pack.add(lower_key)
+                staged_pairs.append((verified_file, safe_name))
 
-            saved_names_summary: str = ", ".join(path.name for path in saved_files)
-            self.db.update_cc_item_status(
+            # 대상 폴더 내 동일 파일명 충돌 감지
+            conflicts: list[dict[str, str]] = []
+            for _, safe_name in staged_pairs:
+                candidate_dest: Path = target_dir / safe_name
+                if candidate_dest.exists():
+                    suggested_name: str = _unique_destination_path(
+                        target_dir, safe_name
+                    ).name
+                    conflicts.append(
+                        {
+                            "original_name": safe_name,
+                            "suggested_name": suggested_name,
+                        }
+                    )
+
+            if conflicts and conflict_action is None:
+                token: str = uuid.uuid4().hex
+                pending_job = PendingConflictJob(
+                    token=token,
+                    item_id=item_id,
+                    download_url=download_url,
+                    final_url=final_url,
+                    job_dir=job_dir,
+                    target_dir=target_dir,
+                    staged_files=staged_pairs,
+                    conflicts=conflicts,
+                    file_hash=integrity.file_hash,
+                    is_duplicate=integrity.is_duplicate,
+                )
+                with self._lock:
+                    self._pending_conflicts[token] = pending_job
+                keep_staging_for_conflict = True
+                self.db.update_cc_item_status(item_id=item_id, status=previous_status)
+                conflict_names_str: str = ", ".join(
+                    c["original_name"] for c in conflicts
+                )
+                return DownloadResult(
+                    item_id=item_id,
+                    status="conflict",
+                    message=f"동일한 이름의 파일({conflict_names_str})이 이미 존재합니다. 처리 방식을 선택해 주세요.",
+                    file_hash=integrity.file_hash,
+                    is_duplicate=integrity.is_duplicate,
+                    final_url=final_url,
+                    stage="conflict",
+                    conflict_token=token,
+                    conflicts=conflicts,
+                )
+
+            return self._deploy_staged_files(
                 item_id=item_id,
-                status="completed",
-                file_name=saved_names_summary,
-                file_hash=integrity.file_hash,
-            )
-
-            success_msg: str = (
-                f"다운로드 및 보안 검증 완료 ({len(saved_files)}개 파일 배치)"
-            )
-            if integrity.is_duplicate:
-                success_msg += " [참고: 동일 SHA-256 해시 이력 존재]"
-
-            self._write_jsonl_log(
-                {
-                    "event": "download_completed",
-                    "item_id": item_id,
-                    "download_url": download_url,
-                    "final_url": final_url,
-                    "status": "completed",
-                    "stage": "completed",
-                    "file_hash": integrity.file_hash,
-                    "is_duplicate": integrity.is_duplicate,
-                    "saved_files": [str(path) for path in saved_files],
-                    "reason": success_msg,
-                }
-            )
-
-            return DownloadResult(
-                item_id=item_id,
-                status="completed",
-                message=success_msg,
-                saved_files=saved_files,
+                download_url=download_url,
+                final_url=final_url,
+                target_dir=target_dir,
+                staged_files=staged_pairs,
                 file_hash=integrity.file_hash,
                 is_duplicate=integrity.is_duplicate,
-                final_url=final_url,
-                stage="completed",
+                conflict_action=conflict_action,
+                custom_names=custom_names,
             )
 
         except SecurityValidationError as sec_err:
@@ -515,4 +1057,5 @@ class DownloadEngine:
             )
 
         finally:
-            _cleanup_staging_job_dir(job_dir, self.config.staging_dir)
+            if not keep_staging_for_conflict:
+                _cleanup_staging_job_dir(job_dir, self.config.staging_dir)

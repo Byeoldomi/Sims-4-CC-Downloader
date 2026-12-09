@@ -2,7 +2,7 @@
 
 제작자(creators), CC 항목(cc_items), 환경설정(app_settings), 도메인 보안 규칙(domain_rules),
 업적(achievements) 5개 테이블의 스키마와 인덱스를 초기화하고,
-안전한 파라미터 바인딩 기반의 CRUD(생성·조회·수정·삭제) 메서드를 제공합니다.
+안전한 파라미터 바인딩 및 WAL 동시성 모드 기반의 CRUD 메서드를 제공합니다.
 """
 
 from __future__ import annotations
@@ -14,7 +14,11 @@ import sqlite3
 from typing import Any, Iterator
 import unicodedata
 
-from src.storage.config import DEFAULT_MAX_ZIP_SIZE_MB, get_default_config
+from src.storage.config import (
+    DEFAULT_MAX_ZIP_SIZE_MB,
+    get_default_config,
+    is_system_blocked_domain,
+)
 
 # 유효한 CC 항목 상태 값 및 도메인 규칙 유형 상수
 VALID_CC_STATUSES: frozenset[str] = frozenset(
@@ -26,13 +30,49 @@ VALID_DOMAIN_RULE_TYPES: frozenset[str] = frozenset({"allow", "block"})
 SETTING_MODS_FOLDER_PATH: str = "mods_folder_path"
 SETTING_MAX_ZIP_SIZE_MB: str = "max_zip_size_mb"
 
-# 초기 기본 허용 도메인(화이트리스트) 목록
+# 초기 기본 허용 도메인(화이트리스트) 및 공식 CDN 목록
 DEFAULT_ALLOWED_DOMAINS: tuple[tuple[str, str], ...] = (
-    ("simfileshare.net", "SimFileShare 기본 허용 도메인"),
-    ("curseforge.com", "CurseForge 기본 허용 도메인"),
-    ("patreon.com", "Patreon 기본 허용 도메인"),
-    ("blog.naver.com", "네이버 블로그 기본 허용 도메인"),
-    ("tistory.com", "티스토리 기본 허용 도메인"),
+    ("simfileshare.net", "SimFileShare 공식 배포 도메인"),
+    ("curseforge.com", "CurseForge 공식 배포 도메인"),
+    ("forgecdn.net", "CurseForge 공식 파일 전송(CDN) 도메인"),
+    ("patreon.com", "Patreon 공식 배포 도메인"),
+    ("patreonusercontent.com", "Patreon 공식 첨부파일(CDN) 도메인"),
+    ("blog.naver.com", "네이버 블로그 공식 배포 도메인"),
+    ("pstatic.net", "네이버 블로그 공식 첨부파일(CDN) 도메인"),
+    ("naver.net", "네이버 첨부파일 전송 도메인"),
+    ("tistory.com", "티스토리 공식 배포 도메인"),
+    ("kakaocdn.net", "티스토리/카카오 공식 첨부파일(CDN) 도메인"),
+    ("daumcdn.net", "티스토리/다음 공식 첨부파일(CDN) 도메인"),
+    ("tumblr.com", "텀블러 공식 배포 도메인"),
+    ("drive.google.com", "구글 드라이브 공식 배포 도메인"),
+    ("drive.usercontent.google.com", "구글 드라이브 파일 전송(CDN) 도메인"),
+    ("dropbox.com", "드롭박스 공식 배포 도메인"),
+    ("dl.dropboxusercontent.com", "드롭박스 파일 전송(CDN) 도메인"),
+)
+
+# 기본 업적 시드 목록 (code, title, description)
+DEFAULT_ACHIEVEMENTS: tuple[tuple[str, str, str], ...] = (
+    ("FIRST_REGISTER", "첫 CC 수집가", "첫 번째 심즈 4 CC 항목을 목록에 등록했습니다."),
+    (
+        "FIRST_DOWNLOAD",
+        "안전한 첫걸음",
+        "3중 보안 검증을 통과하여 첫 CC 다운로드를 완료했습니다.",
+    ),
+    (
+        "DOWNLOAD_10",
+        "옷장 가득 CC",
+        "누적 10개 이상의 CC 항목 다운로드를 완료했습니다.",
+    ),
+    (
+        "CREATOR_5",
+        "크리에이터 탐험가",
+        "서로 다른 제작자 5명 이상의 CC 항목을 수집했습니다.",
+    ),
+    (
+        "SECURITY_GUARD",
+        "철벽 보안관",
+        "위험하거나 허용되지 않은 파일 또는 링크를 보안 검증으로 차단했습니다.",
+    ),
 )
 
 
@@ -58,7 +98,7 @@ def _normalize_text(value: str) -> str:
 
 
 def _normalize_domain(domain: str) -> str:
-    """도메인 문자열을 소문자 및 앞뒤 공백 제거 형태로 정규화합니다.
+    """도메인 문자열을 소문자 및 앞뒤 공백·마침표 제거 형태로 정규화합니다.
 
     Args:
         domain: 정규화할 도메인 문자열.
@@ -66,7 +106,7 @@ def _normalize_domain(domain: str) -> str:
     Returns:
         소문자로 통일된 도메인 문자열.
     """
-    return _normalize_text(domain).lower()
+    return _normalize_text(domain).lower().rstrip(".")
 
 
 class DatabaseManager:
@@ -91,16 +131,18 @@ class DatabaseManager:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        """외래 키 제약 조건이 활성화된 SQLite 연결 컨텍스트를 제공합니다.
+        """외래 키 제약 조건 및 WAL 동시성 모드가 활성화된 SQLite 연결을 제공합니다.
 
         정상 종료 시 트랜잭션을 커밋하고, 예외 발생 시 롤백한 뒤 연결을 닫습니다.
 
         Yields:
             sqlite3.Row 팩토리가 설정된 SQLite 연결 객체.
         """
-        conn: sqlite3.Connection = sqlite3.connect(self.db_path)
+        conn: sqlite3.Connection = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         try:
             yield conn
             conn.commit()
@@ -369,7 +411,7 @@ class DatabaseManager:
             name: CC 항목 이름.
             source_url: 공식 배포글 페이지 URL.
             download_url: 실제 다운로드 URL.
-            category: CC 유형 (예: hair, clothes, furniture, etc).
+            category: CC 유형 (예: hair, clothes, makeup, skin, preset, accessory, pose, furniture, build, etc).
             sub_folder: Mods 폴더 내 배치할 하위 폴더 경로.
             file_name: 저장된 파일명 (선택).
             file_hash: SHA-256 해시 값 (선택).
@@ -423,6 +465,80 @@ class DatabaseManager:
                 ),
             )
             return int(cursor.lastrowid)
+
+    def update_cc_item(
+        self,
+        item_id: int,
+        creator_id: int,
+        name: str,
+        source_url: str,
+        download_url: str,
+        category: str = "etc",
+        sub_folder: str = "",
+    ) -> bool:
+        """등록된 CC 항목의 기본 메타데이터(이름, 제작자, URL, 유형, 하위 폴더)를 수정합니다.
+
+        다운로드 URL이 기존과 달라진 경우 차단/실패 상태였던 항목을 'pending'으로 초기화합니다.
+
+        Args:
+            item_id: 수정할 CC 항목 ID.
+            creator_id: 변경할 제작자 ID.
+            name: 변경할 CC 이름.
+            source_url: 변경할 배포글 URL.
+            download_url: 변경할 다운로드 URL.
+            category: 변경할 CC 유형.
+            sub_folder: 변경할 하위 폴더 경로.
+
+        Returns:
+            수정된 행이 있으면 True, 대상 ID가 없으면 False.
+
+        Raises:
+            ValueError: 필수 필드가 비어 있는 경우.
+        """
+        normalized_name: str = _normalize_text(name)
+        if not normalized_name:
+            raise ValueError("CC 항목 이름은 비어 있을 수 없습니다.")
+        cleaned_source: str = source_url.strip()
+        cleaned_download: str = download_url.strip()
+        if not cleaned_source or not cleaned_download:
+            raise ValueError("배포글 URL과 다운로드 URL은 비어 있을 수 없습니다.")
+
+        existing: dict[str, Any] | None = self.get_cc_item_by_id(item_id)
+        if existing is None:
+            return False
+
+        next_status: str = str(existing["status"])
+        if cleaned_download != str(existing["download_url"]) and next_status in {
+            "failed",
+            "blocked",
+        }:
+            next_status = "pending"
+
+        with self._connection() as conn:
+            cursor: sqlite3.Cursor = conn.execute(
+                """
+                UPDATE cc_items
+                SET creator_id = ?,
+                    name = ?,
+                    source_url = ?,
+                    download_url = ?,
+                    category = ?,
+                    sub_folder = ?,
+                    status = ?
+                WHERE id = ?;
+                """,
+                (
+                    creator_id,
+                    normalized_name,
+                    cleaned_source,
+                    cleaned_download,
+                    _normalize_text(category) or "etc",
+                    _normalize_text(sub_folder),
+                    next_status,
+                    item_id,
+                ),
+            )
+            return cursor.rowcount > 0
 
     def get_cc_item_by_id(self, item_id: int) -> dict[str, Any] | None:
         """고유 ID로 단일 CC 항목을 제작자 정보와 함께 조인하여 조회합니다.
@@ -567,11 +683,16 @@ class DatabaseManager:
             )
             return cursor.rowcount > 0
 
-    def find_cc_item_by_hash(self, file_hash: str) -> dict[str, Any] | None:
+    def find_cc_item_by_hash(
+        self,
+        file_hash: str,
+        exclude_item_id: int | None = None,
+    ) -> dict[str, Any] | None:
         """SHA-256 파일 해시와 일치하는 기존 CC 항목을 조회합니다.
 
         Args:
             file_hash: 조회할 SHA-256 16진수 해시 문자열.
+            exclude_item_id: 자기 자신과의 중복 판정을 피하기 위해 제외할 항목 ID (선택).
 
         Returns:
             일치하는 CC 항목 딕셔너리 (제작자 이름 포함). 없으면 None.
@@ -581,31 +702,54 @@ class DatabaseManager:
             return None
 
         with self._connection() as conn:
-            row: sqlite3.Row | None = conn.execute(
-                """
-                SELECT
-                    ci.*,
-                    c.name AS creator_name,
-                    c.platform AS creator_platform
-                FROM cc_items AS ci
-                INNER JOIN creators AS c ON ci.creator_id = c.id
-                WHERE ci.file_hash = ?
-                LIMIT 1;
-                """,
-                (normalized_hash,),
-            ).fetchone()
+            if exclude_item_id is not None:
+                row: sqlite3.Row | None = conn.execute(
+                    """
+                    SELECT
+                        ci.*,
+                        c.name AS creator_name,
+                        c.platform AS creator_platform
+                    FROM cc_items AS ci
+                    INNER JOIN creators AS c ON ci.creator_id = c.id
+                    WHERE ci.file_hash = ? AND ci.id != ?
+                    LIMIT 1;
+                    """,
+                    (normalized_hash, exclude_item_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT
+                        ci.*,
+                        c.name AS creator_name,
+                        c.platform AS creator_platform
+                    FROM cc_items AS ci
+                    INNER JOIN creators AS c ON ci.creator_id = c.id
+                    WHERE ci.file_hash = ?
+                    LIMIT 1;
+                    """,
+                    (normalized_hash,),
+                ).fetchone()
             return dict(row) if row is not None else None
 
-    def is_duplicate_hash(self, file_hash: str) -> bool:
+    def is_duplicate_hash(
+        self,
+        file_hash: str,
+        exclude_item_id: int | None = None,
+    ) -> bool:
         """동일한 SHA-256 해시를 가진 파일이 이미 등록되어 있는지 확인합니다.
 
         Args:
             file_hash: 중복 여부를 확인할 SHA-256 해시 문자열.
+            exclude_item_id: 제외할 자기 자신의 항목 ID (선택).
 
         Returns:
             동일 해시가 존재하면 True, 아니면 False.
         """
-        return self.find_cc_item_by_hash(file_hash) is not None
+        return (
+            self.find_cc_item_by_hash(file_hash, exclude_item_id=exclude_item_id)
+            is not None
+        )
 
     # ------------------------------------------------------------------
     # 환경설정(app_settings) CRUD
@@ -684,7 +828,9 @@ class DatabaseManager:
             SETTING_MAX_ZIP_SIZE_MB, str(DEFAULT_MAX_ZIP_SIZE_MB)
         )
         try:
-            parsed: int = int(raw_value) if raw_value is not None else DEFAULT_MAX_ZIP_SIZE_MB
+            parsed: int = (
+                int(raw_value) if raw_value is not None else DEFAULT_MAX_ZIP_SIZE_MB
+            )
             return parsed if parsed > 0 else DEFAULT_MAX_ZIP_SIZE_MB
         except ValueError:
             return DEFAULT_MAX_ZIP_SIZE_MB
@@ -701,6 +847,8 @@ class DatabaseManager:
     ) -> int:
         """도메인 허용(allow) 또는 차단(block) 규칙을 추가합니다.
 
+        영구 차단 목록(SYSTEM_BLOCKED_DOMAINS)에 해당하는 도메인은 절대 'allow'로 추가할 수 없습니다.
+
         Args:
             domain: 규칙을 적용할 도메인명 (예: 'www.curseforge.com').
             rule_type: 규칙 유형 ('allow' 또는 'block').
@@ -710,16 +858,26 @@ class DatabaseManager:
             새로 등록된 도메인 규칙의 정수 ID.
 
         Raises:
-            ValueError: 도메인이 비어 있거나 rule_type이 유효하지 않은 경우.
+            ValueError: 도메인이 비어 있거나, 형식이 잘못되었거나, 영구 차단 도메인을 허용하려 하거나,
+                rule_type이 유효하지 않은 경우.
             sqlite3.IntegrityError: 동일한 도메인 규칙이 이미 존재하는 경우.
         """
         normalized_domain: str = _normalize_domain(domain)
         if not normalized_domain:
             raise ValueError("도메인은 비어 있을 수 없습니다.")
+        if any(ch in normalized_domain for ch in ("/", ":", " ", "?", "#")):
+            raise ValueError(
+                f"도메인에는 프로토콜(https://)이나 경로(/), 포트(:)를 포함할 수 없습니다: {domain}"
+            )
         if rule_type not in VALID_DOMAIN_RULE_TYPES:
             raise ValueError(
                 f"허용되지 않는 도메인 규칙 유형입니다: {rule_type} "
                 f"(허용: {sorted(VALID_DOMAIN_RULE_TYPES)})"
+            )
+        if rule_type == "allow" and is_system_blocked_domain(normalized_domain):
+            raise ValueError(
+                f"영구 차단 대상(무단 재배포 또는 광고 단축 도메인)은 허용 목록에 추가할 수 없습니다: "
+                f"{normalized_domain}"
             )
 
         with self._connection() as conn:
@@ -801,7 +959,7 @@ class DatabaseManager:
             return cursor.rowcount > 0
 
     def seed_default_domain_rules(self) -> int:
-        """기본 허용 도메인(화이트리스트) 목록을 중복 없이 초기 등록합니다.
+        """기본 허용 도메인(화이트리스트) 및 공식 CDN 목록을 중복 없이 초기 등록합니다.
 
         이미 등록된 도메인은 기존 규칙(allow/block)을 덮어쓰지 않고 유지합니다.
 
@@ -825,8 +983,29 @@ class DatabaseManager:
             return conn.total_changes - before
 
     # ------------------------------------------------------------------
-    # 업적(achievements) CRUD
+    # 업적(achievements) CRUD 및 조건 자동 평가
     # ------------------------------------------------------------------
+
+    def seed_default_achievements(self) -> int:
+        """기본 업적 정의 목록을 중복 없이 초기 등록합니다.
+
+        Returns:
+            새로 추가된 업적 정의 수.
+        """
+        rows: list[tuple[str, str, str]] = [
+            (code.strip(), _normalize_text(title), _normalize_text(desc))
+            for code, title, desc in DEFAULT_ACHIEVEMENTS
+        ]
+        with self._connection() as conn:
+            before: int = conn.total_changes
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO achievements (code, title, description, unlocked_at)
+                VALUES (?, ?, ?, NULL);
+                """,
+                rows,
+            )
+            return conn.total_changes - before
 
     def add_achievement(
         self,
@@ -894,3 +1073,55 @@ class DatabaseManager:
                 "SELECT * FROM achievements ORDER BY id ASC;"
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def evaluate_and_unlock_achievements(self) -> list[dict[str, Any]]:
+        """현재 CC 수집·다운로드·차단 통계를 평가하여 새로 달성된 업적을 해금합니다.
+
+        Returns:
+            이번 호출로 새롭게 달성된 업적 딕셔너리 리스트.
+        """
+        with self._connection() as conn:
+            total_items: int = int(
+                conn.execute("SELECT COUNT(*) FROM cc_items;").fetchone()[0]
+            )
+            completed_items: int = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM cc_items WHERE status = 'completed';"
+                ).fetchone()[0]
+            )
+            blocked_items: int = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM cc_items WHERE status = 'blocked';"
+                ).fetchone()[0]
+            )
+            distinct_creators: int = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT creator_id) FROM cc_items;"
+                ).fetchone()[0]
+            )
+
+        candidate_codes: list[str] = []
+        if total_items >= 1:
+            candidate_codes.append("FIRST_REGISTER")
+        if completed_items >= 1:
+            candidate_codes.append("FIRST_DOWNLOAD")
+        if completed_items >= 10:
+            candidate_codes.append("DOWNLOAD_10")
+        if distinct_creators >= 5:
+            candidate_codes.append("CREATOR_5")
+        if blocked_items >= 1:
+            candidate_codes.append("SECURITY_GUARD")
+
+        newly_unlocked_codes: set[str] = set()
+        for code in candidate_codes:
+            if self.unlock_achievement(code):
+                newly_unlocked_codes.add(code)
+
+        if not newly_unlocked_codes:
+            return []
+
+        return [
+            ach
+            for ach in self.list_achievements()
+            if ach["code"] in newly_unlocked_codes
+        ]

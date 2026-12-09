@@ -16,8 +16,11 @@ from src.core.security import (
     ArchiveSecurityError,
     FileIntegrityError,
     MAGIC_NUMBER_DBPF,
+    MAGIC_NUMBER_ZIP_PK,
+    SecurityValidationError,
     SecurityValidator,
     UrlSecurityError,
+    validate_subfolder_relpath,
 )
 from src.storage.database import DatabaseManager
 
@@ -242,3 +245,115 @@ def test_safe_extract_valid_zip(
     assert len(extracted_files) == 1
     assert extracted_files[0].name == "good_item.package"
     assert extracted_files[0].exists()
+
+
+def test_block_ts4script_direct_and_inside_zip(
+    validator_with_db: tuple[SecurityValidator, DatabaseManager],
+    tmp_path: Path,
+) -> None:
+    """직접 다운로드된 .ts4script와 ZIP 내부의 .ts4script를 모두 차단하는지 검증합니다."""
+    validator, _ = validator_with_db
+
+    # 1) 직접 다운로드된 .ts4script 즉시 차단 및 삭제
+    direct_script: Path = tmp_path / "sneaky_mod.ts4script"
+    direct_script.write_bytes(MAGIC_NUMBER_ZIP_PK + b"FAKE_SCRIPT_ARCHIVE")
+
+    with pytest.raises(FileIntegrityError, match="ts4script"):
+        validator.validate_file_integrity(direct_script, delete_on_fail=True)
+    assert not direct_script.exists()
+
+    # 2) ZIP 압축 파일 내부에 .package와 .ts4script가 함께 섞여 있을 때 전체 차단
+    mixed_zip: Path = tmp_path / "mixed_cc_and_script.zip"
+    extract_dir: Path = tmp_path / "staging_mixed"
+    with zipfile.ZipFile(mixed_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("hair.package", MAGIC_NUMBER_DBPF + b"VALID_PACKAGE")
+        zf.writestr("payload.ts4script", b"MALICIOUS_SCRIPT")
+
+    with pytest.raises(ArchiveSecurityError, match="ts4script"):
+        validator.safe_extract_zip(mixed_zip, extract_dir)
+
+
+def test_block_dns_rebinding_private_and_loopback_ips(
+    validator_with_db: tuple[SecurityValidator, DatabaseManager],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """허용 도메인이라도 DNS 조회 결과가 사설망·루프백 IP이면 차단하는지 검증합니다."""
+    import socket
+
+    validator, _ = validator_with_db
+
+    # 내부 사설 IP(192.168.1.10) 반환 시 차단
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.10", 443))
+        ],
+    )
+    with pytest.raises(UrlSecurityError, match="사설망"):
+        validator.validate_url(
+            "https://cdn.curseforge.com/files/hair.package",
+            verify_dns=True,
+        )
+
+    # 루프백 IP(127.0.0.1) 반환 시 차단
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ],
+    )
+    with pytest.raises(UrlSecurityError, match="사설망"):
+        validator.validate_url(
+            "https://cdn.curseforge.com/files/hair.package",
+            verify_dns=True,
+        )
+
+    # 정상 공인 IP(104.18.12.34) 반환 시 통과
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.12.34", 443))
+        ],
+    )
+    assert (
+        validator.validate_url(
+            "https://cdn.curseforge.com/files/hair.package",
+            verify_dns=True,
+        )
+        == "https://cdn.curseforge.com/files/hair.package"
+    )
+
+
+def test_system_blocked_domains_always_rejected(
+    validator_with_db: tuple[SecurityValidator, DatabaseManager],
+) -> None:
+    """영구 차단 목록 도메인이 다운로드 URL 및 배포글 URL에서 모두 차단되는지 검증합니다."""
+    validator, _ = validator_with_db
+
+    with pytest.raises(UrlSecurityError, match="영구 차단"):
+        validator.validate_url("https://kemono.su/patreon/user/123")
+
+    with pytest.raises(UrlSecurityError, match="재배포"):
+        validator.validate_source_url("https://linkvertise.com/12345/cc")
+
+
+def test_subfolder_depth_limit_and_traversal_guard() -> None:
+    """심즈 4 하위 폴더 5단계 깊이 제한, 상위 탈출(..), 예약 장치명 차단을 검증합니다."""
+    assert validate_subfolder_relpath(r"Hair\Creator\2026\Spring\Wave") == (
+        "Hair/Creator/2026/Spring/Wave"
+    )
+
+    # 6단계 초과 차단
+    with pytest.raises(SecurityValidationError, match="5단계"):
+        validate_subfolder_relpath("L1/L2/L3/L4/L5/L6")
+
+    # 상위 경로 탈출 차단
+    with pytest.raises(SecurityValidationError):
+        validate_subfolder_relpath("Hair/../../System32")
+
+    # Windows 예약 이름 차단
+    with pytest.raises(SecurityValidationError):
+        validate_subfolder_relpath("CON/Hair")

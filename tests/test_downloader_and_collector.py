@@ -1,0 +1,334 @@
+"""다운로드 엔진, 4가지 파일 충돌 해결, 배포글 수집기 및 포터블 경로 단위 테스트."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import sys
+from typing import Any
+import zipfile
+
+import pytest
+import requests
+
+from src.api.bridge import ApiBridge
+from src.core.collector import MetadataCollector
+from src.core.downloader import (
+    CONFLICT_BACKUP_OVERWRITE,
+    CONFLICT_RENAME_KEEP,
+    CONFLICT_RENAME_REMOVE_OLD,
+    CONFLICT_REPLACE_OVERWRITE,
+    DownloadEngine,
+)
+from src.core.security import MAGIC_NUMBER_DBPF, SecurityValidator
+from src.storage.config import AppConfig, ensure_data_directories, resolve_portable_data_dir
+from src.storage.database import DatabaseManager
+
+
+class _FakeStreamResponse:
+    """네트워크 연결 없이 requests.Response 스트리밍 인터페이스를 모사하는 테스트용 객체."""
+
+    def __init__(
+        self,
+        body: bytes,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        encoding: str = "utf-8",
+    ) -> None:
+        self._body: bytes = body
+        self.status_code: int = status_code
+        self.headers: dict[str, str] = headers or {}
+        self.encoding: str = encoding
+        self.closed: bool = False
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    def iter_content(self, chunk_size: int = 8192):
+        stream = io.BytesIO(self._body)
+        while chunk := stream.read(chunk_size):
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeSession:
+    """URL별 미리 정의된 응답을 반환하는 모의 HTTP 세션."""
+
+    def __init__(self, routes: dict[str, _FakeStreamResponse]) -> None:
+        self.routes: dict[str, _FakeStreamResponse] = routes
+        self.headers: dict[str, str] = {}
+
+    def get(self, url: str, **_: Any) -> _FakeStreamResponse:
+        if url not in self.routes:
+            raise requests.ConnectionError(f"Unmapped test URL: {url}")
+        return self.routes[url]
+
+    def close(self) -> None:
+        pass
+
+
+def _make_test_env(
+    tmp_path: Path,
+    routes: dict[str, _FakeStreamResponse],
+) -> tuple[AppConfig, DatabaseManager, DownloadEngine, ApiBridge, Path]:
+    """임시 Mods 폴더, DB, 다운로드 엔진, 브릿지를 일괄 초기화합니다."""
+    data_dir: Path = tmp_path / "data"
+    mods_dir: Path = tmp_path / "Mods"
+    mods_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = AppConfig(
+        project_root=tmp_path,
+        data_dir=data_dir,
+        db_path=data_dir / "test.db",
+        staging_dir=data_dir / "staging",
+        backups_dir=data_dir / "backups",
+        logs_dir=data_dir / "logs",
+        ui_dir=tmp_path / "ui",
+    )
+    ensure_data_directories(cfg)
+
+    db = DatabaseManager(db_path=cfg.db_path)
+    db.seed_default_domain_rules()
+    db.seed_default_achievements()
+    db.set_setting("mods_folder_path", str(mods_dir))
+
+    validator = SecurityValidator(db=db)
+    fake_session = _FakeSession(routes=routes)
+    engine = DownloadEngine(
+        db=db,
+        validator=validator,
+        config=cfg,
+        session=fake_session,  # type: ignore[arg-type]
+        verify_dns=False,
+    )
+    collector = MetadataCollector(validator=validator, verify_dns=False)
+    bridge = ApiBridge(db=db, engine=engine, validator=validator, collector=collector)
+    return cfg, db, engine, bridge, mods_dir
+
+
+def test_download_extensionless_zip_url_via_magic_number(tmp_path: Path) -> None:
+    """URL에 확장자가 없어도 매직 넘버(PK)로 .zip을 판별해 내부 .package만 배치하는지 검증합니다."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pose_pack.package", MAGIC_NUMBER_DBPF + b"POSE_DATA")
+        zf.writestr("preview.png", b"PNG_IMAGE_IGNORED")
+
+    dl_url = "https://simfileshare.net/download/987654/"
+    _, _, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={dl_url: _FakeStreamResponse(buf.getvalue())},
+    )
+
+    reg = bridge.register_cc_item(
+        name="Couple Pose Pack",
+        creator_name="PoseMaker",
+        source_url="https://www.patreon.com/posts/987654",
+        download_url=dl_url,
+        category="pose",
+        sub_folder="Pose/Couple",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert (mods_dir / "Pose" / "Couple" / "pose_pack.package").exists()
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        CONFLICT_BACKUP_OVERWRITE,
+        CONFLICT_REPLACE_OVERWRITE,
+        CONFLICT_RENAME_KEEP,
+        CONFLICT_RENAME_REMOVE_OLD,
+    ],
+)
+def test_conflict_resolution_all_four_modes(tmp_path: Path, action: str) -> None:
+    """동일 파일명이 이미 존재할 때 4가지 충돌 처리 선택지가 모두 정확히 동작하는지 검증합니다."""
+    dl_url = "https://edge.forgecdn.net/files/1/2/skin_overlay.package"
+    new_payload = MAGIC_NUMBER_DBPF + b"NEW_FIXED_CC_CONTENT"
+    old_payload = MAGIC_NUMBER_DBPF + b"OLD_BROKEN_CC_CONTENT"
+
+    cfg, _, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={dl_url: _FakeStreamResponse(new_payload)},
+    )
+
+    existing_file: Path = mods_dir / "skin_overlay.package"
+    existing_file.write_bytes(old_payload)
+
+    reg = bridge.register_cc_item(
+        name="Soft Skin Overlay",
+        creator_name="SkinCreator",
+        source_url="https://www.curseforge.com/sims4/mods/soft-skin",
+        download_url=dl_url,
+        category="skin",
+    )
+    item_id: int = reg["data"]["item"]["id"]
+
+    # 1차 호출 시 즉시 덮어쓰지 않고 conflict 상태와 토큰을 반환해야 함
+    first = bridge.download_cc_item(item_id)
+    assert first["ok"] is True
+    assert first["data"]["status"] == "conflict"
+    token: str = first["data"]["conflict_token"]
+    assert token
+
+    custom_names = {"skin_overlay.package": "skin_overlay_v2.package"}
+    resolved = bridge.resolve_download_conflict(token, action, custom_names)
+    assert resolved["ok"] is True
+    assert resolved["data"]["status"] == "completed"
+
+    if action == CONFLICT_BACKUP_OVERWRITE:
+        assert existing_file.read_bytes() == new_payload
+        backups = list(cfg.backups_dir.glob("overwrite_*_skin_overlay.package"))
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == old_payload
+    elif action == CONFLICT_REPLACE_OVERWRITE:
+        assert existing_file.read_bytes() == new_payload
+        assert list(cfg.backups_dir.glob("*")) == []
+    elif action == CONFLICT_RENAME_KEEP:
+        assert existing_file.read_bytes() == old_payload
+        assert (mods_dir / "skin_overlay_v2.package").read_bytes() == new_payload
+    elif action == CONFLICT_RENAME_REMOVE_OLD:
+        assert not existing_file.exists()
+        assert (mods_dir / "skin_overlay_v2.package").read_bytes() == new_payload
+
+
+def test_delete_cc_item_list_only_vs_backup_mods(tmp_path: Path) -> None:
+    """목록 삭제 시 Mods 파일 유지 옵션과 백업 이동 제거 옵션을 각각 검증합니다."""
+    dl_url = "https://c10.patreonusercontent.com/4/patreon-media/pearl_necklace.package"
+    payload = MAGIC_NUMBER_DBPF + b"ACCESSORY_PACKAGE"
+
+    cfg, _, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            dl_url: _FakeStreamResponse(payload),
+        },
+    )
+
+    # 1) 목록에서만 삭제 (Mods 파일 유지)
+    reg1 = bridge.register_cc_item(
+        name="Pearl Necklace",
+        creator_name="AccCreator",
+        source_url="https://www.patreon.com/posts/111",
+        download_url=dl_url,
+        category="accessory",
+    )
+    id1 = reg1["data"]["item"]["id"]
+    bridge.download_cc_item(id1)
+    installed = mods_dir / "pearl_necklace.package"
+    assert installed.exists()
+
+    del1 = bridge.delete_cc_item(id1, remove_mods_files=False)
+    assert del1["ok"] is True
+    assert installed.exists()
+
+    # 2) Mods 파일도 백업 폴더(data/backups/)로 이동하여 제거
+    reg2 = bridge.register_cc_item(
+        name="Pearl Necklace Re-registered",
+        creator_name="AccCreator",
+        source_url="https://www.patreon.com/posts/111",
+        download_url=dl_url,
+        category="accessory",
+    )
+    id2 = reg2["data"]["item"]["id"]
+    # 기존 파일이 있으므로 backup_overwrite로 완료 상태 생성
+    c_res = bridge.download_cc_item(id2)
+    bridge.resolve_download_conflict(
+        c_res["data"]["conflict_token"], CONFLICT_REPLACE_OVERWRITE, {}
+    )
+    assert installed.exists()
+
+    del2 = bridge.delete_cc_item(id2, remove_mods_files=True)
+    assert del2["ok"] is True
+    assert not installed.exists()
+    removed_backups = list(cfg.backups_dir.glob("removed_*_pearl_necklace.package"))
+    assert len(removed_backups) == 1
+
+
+def test_collector_extracts_patreon_and_naver_blog_metadata(tmp_path: Path) -> None:
+    """배포글 메타데이터 수집기가 Patreon 및 네이버 블로그(mainFrame) 제목·제작자·유형을 추출하는지 검증합니다."""
+    patreon_url = "https://www.patreon.com/posts/cozy-lip-preset-123"
+    naver_outer_url = "https://blog.naver.com/simmer_kr/223999999"
+    naver_inner_url = "https://blog.naver.com/PostView.naver?blogId=simmer_kr&logNo=223999999"
+
+    patreon_html = """
+    <html><head>
+      <meta property="og:title" content="Soft Lip Preset N2 | PeachSim on Patreon" />
+      <meta property="og:site_name" content="Patreon" />
+    </head><body></body></html>
+    """.encode("utf-8")
+
+    naver_outer_html = """
+    <html><head><title>네이버 블로그</title></head>
+    <body><iframe id="mainFrame" src="/PostView.naver?blogId=simmer_kr&amp;logNo=223999999"></iframe></body></html>
+    """.encode("utf-8")
+
+    naver_inner_html = """
+    <html><head>
+      <meta property="og:title" content="[심즈4 배포] 데일리 웨이브 헤어 : 네이버 블로그" />
+      <meta property="naverblog:nickname" content="시머김씨" />
+    </head><body></body></html>
+    """.encode("utf-8")
+
+    _, _, _, bridge, _ = _make_test_env(tmp_path, routes={})
+    fake_session = _FakeSession(
+        routes={
+            patreon_url: _FakeStreamResponse(
+                patreon_html, headers={"Content-Type": "text/html; charset=utf-8"}
+            ),
+            naver_outer_url: _FakeStreamResponse(
+                naver_outer_html, headers={"Content-Type": "text/html; charset=utf-8"}
+            ),
+            naver_inner_url: _FakeStreamResponse(
+                naver_inner_html, headers={"Content-Type": "text/html; charset=utf-8"}
+            ),
+        }
+    )
+
+    p_meta = bridge._collector.extract_from_url(patreon_url, session=fake_session)  # type: ignore[arg-type]
+    assert p_meta.name == "Soft Lip Preset N2"
+    assert p_meta.creator_name == "PeachSim"
+    assert p_meta.suggested_category == "preset"
+
+    n_meta = bridge._collector.extract_from_url(naver_outer_url, session=fake_session)  # type: ignore[arg-type]
+    assert n_meta.name == "[심즈4 배포] 데일리 웨이브 헤어"
+    assert n_meta.creator_name == "시머김씨"
+    assert n_meta.suggested_category == "hair"
+
+
+def test_portable_config_frozen_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """패키징(.exe) 환경에서 쓰기 가능 폴더는 포터블 data/를, 보호 폴더는 AppData를 선택하는지 검증합니다."""
+    portable_exe_dir = tmp_path / "PortableApp"
+    portable_exe_dir.mkdir(parents=True, exist_ok=True)
+    fake_exe = portable_exe_dir / "Sims4CCDownloader.exe"
+    fake_exe.write_bytes(b"EXE")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    assert resolve_portable_data_dir() == (portable_exe_dir / "data").resolve()
+
+    # Program Files 보호 경로 시뮬레이션 시 %LOCALAPPDATA% 자동 우회 확인
+    protected_dir = tmp_path / "FakeProgramFiles" / "Sims4CCDownloader"
+    protected_dir.mkdir(parents=True, exist_ok=True)
+    protected_exe = protected_dir / "Sims4CCDownloader.exe"
+    protected_exe.write_bytes(b"EXE")
+    fake_appdata = tmp_path / "LocalAppData"
+    fake_appdata.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "FakeProgramFiles"))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_appdata))
+    monkeypatch.setattr(sys, "executable", str(protected_exe))
+
+    assert (
+        resolve_portable_data_dir()
+        == (fake_appdata / "Sims4CCDownloader" / "data").resolve()
+    )

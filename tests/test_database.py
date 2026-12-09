@@ -220,3 +220,68 @@ def test_on_delete_cascade_removes_creator_cc_items(
     assert db_manager.delete_creator(creator_id) is True
     assert db_manager.get_creator_by_id(creator_id) is None
     assert db_manager.list_cc_items(creator_id=creator_id) == []
+
+
+def test_system_blocked_domains_cannot_be_added_to_allowlist(
+    db_manager: DatabaseManager,
+) -> None:
+    """영구 차단 목록(무단 재배포·광고 단축 URL)이 허용 목록에 등록되지 않는지 검증합니다."""
+    with pytest.raises(ValueError, match="영구 차단"):
+        db_manager.add_domain_rule("kemono.su", "allow")
+
+    with pytest.raises(ValueError, match="영구 차단"):
+        db_manager.add_domain_rule("sub.linkvertise.com", "allow")
+
+    # 일반 제작자 개인 홈페이지 도메인은 정상 등록 가능
+    rule_id: int = db_manager.add_domain_rule(
+        "aroundthesims4.com",
+        "allow",
+        "제작자 공식 개인 사이트",
+    )
+    assert rule_id > 0
+
+
+def test_default_cdn_seeds_item_update_and_achievements(
+    db_manager: DatabaseManager,
+) -> None:
+    """공식 CDN 시드, CC 항목 정보 수정 및 업적 자동 해금 동작을 검증합니다."""
+    seeded_domains: int = db_manager.seed_default_domain_rules()
+    assert seeded_domains >= 10
+    assert db_manager.get_domain_rule("forgecdn.net") is not None
+    assert db_manager.get_domain_rule("patreonusercontent.com") is not None
+    assert db_manager.get_domain_rule("kakaocdn.net") is not None
+
+    db_manager.seed_default_achievements()
+    creator_id: int = db_manager.add_creator("SimArtist")
+    item_id: int = db_manager.add_cc_item(
+        creator_id=creator_id,
+        name="Old Title",
+        source_url="https://www.patreon.com/posts/10",
+        download_url="https://www.patreon.com/file/10",
+        category="hair",
+        status="blocked",
+    )
+
+    unlocked_first = db_manager.evaluate_and_unlock_achievements()
+    unlocked_codes = {a["code"] for a in unlocked_first}
+    assert "FIRST_REGISTER" in unlocked_codes
+    assert "SECURITY_GUARD" in unlocked_codes
+
+    # 다운로드 URL 수정 시 blocked 상태가 pending으로 자동 초기화되는지 확인
+    assert (
+        db_manager.update_cc_item(
+            item_id=item_id,
+            creator_id=creator_id,
+            name="Updated Skin Overlay",
+            source_url="https://www.patreon.com/posts/10",
+            download_url="https://simfileshare.net/download/777/",
+            category="skin",
+            sub_folder="Skin/SimArtist",
+        )
+        is True
+    )
+    updated_item = db_manager.get_cc_item_by_id(item_id)
+    assert updated_item is not None
+    assert updated_item["name"] == "Updated Skin Overlay"
+    assert updated_item["category"] == "skin"
+    assert updated_item["status"] == "pending"

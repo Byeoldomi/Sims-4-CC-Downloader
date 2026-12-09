@@ -13,9 +13,12 @@ venv/
 .env
 .env.*
 
-# 로컬 런타임 데이터 (DB, 임시 격리 폴더, 로그)
+# 로컬 런타임 데이터 (DB, WAL 임시 파일, 백업, 임시 격리 폴더, 로그)
 data/*.db
+data/*.db-wal
+data/*.db-shm
 data/*.sqlite*
+data/backups/
 data/staging/
 data/logs/
 
