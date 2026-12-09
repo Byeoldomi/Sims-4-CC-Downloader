@@ -332,3 +332,58 @@ def test_portable_config_frozen_paths(
         resolve_portable_data_dir()
         == (fake_appdata / "Sims4CCDownloader" / "data").resolve()
     )
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "expected_keyword"),
+    [
+        (
+            b"<html><body>Server busy</body></html>",
+            {"Content-Type": "text/html; charset=utf-8"},
+            "웹페이지(HTML)",
+        ),
+        (
+            b"\n  <!DOCTYPE html><html><head><title>Wait</title></head></html>",
+            {"Content-Type": "application/octet-stream"},
+            "웹페이지(HTML)",
+        ),
+        (
+            b"",
+            {"Content-Type": "application/octet-stream"},
+            "빈 응답(0바이트)",
+        ),
+    ],
+)
+def test_download_html_or_empty_response_reports_failed_not_blocked(
+    tmp_path: Path,
+    body: bytes,
+    headers: dict[str, str],
+    expected_keyword: str,
+) -> None:
+    """서버가 파일 대신 HTML 웹페이지나 빈 응답을 반환하면 보안차단이 아닌 실패 사유로 안내하는지 검증합니다."""
+    dl_url = "https://simfileshare.net/download/1150208/"
+    _, db, _, bridge, _ = _make_test_env(
+        tmp_path,
+        routes={dl_url: _FakeStreamResponse(body, headers=headers)},
+    )
+
+    reg = bridge.register_cc_item(
+        name="Half Bun for Toddlers",
+        creator_name="KiaraZurk",
+        source_url="https://www.patreon.com/posts/1150208",
+        download_url=dl_url,
+        category="hair",
+        sub_folder="CAS/KiaraZurk",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is False
+    assert res["data"]["status"] == "failed"
+    assert res["data"]["stage"] == "response"
+    assert expected_keyword in res["message"]
+
+    saved_item = db.get_cc_item_by_id(item_id)
+    assert saved_item is not None
+    assert saved_item["status"] == "failed"

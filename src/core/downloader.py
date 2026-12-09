@@ -69,6 +69,47 @@ VALID_CONFLICT_ACTIONS: frozenset[str] = frozenset(
 # 파일명 금지 문자 치환 패턴 (Windows 파일시스템 기준)
 INVALID_FILENAME_PATTERN: re.Pattern[str] = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+# 서버가 파일 대신 웹페이지(HTML)를 반환했는지 판별하기 위한 MIME 타입 및 본문 접두사
+HTML_CONTENT_TYPES: frozenset[str] = frozenset(
+    {"text/html", "application/xhtml+xml"}
+)
+HTML_SNIFF_PREFIXES: tuple[bytes, ...] = (
+    b"<!doctype html",
+    b"<html",
+    b"<head",
+    b"<body",
+    b"<title",
+    b"<meta",
+    b"<script",
+)
+
+
+class DownloadResponseError(Exception):
+    """서버가 실제 CC 파일 대신 웹페이지(HTML)나 빈 응답 등 비정상 응답을 반환했을 때 발생하는 예외."""
+
+    def __init__(self, reason: str, stage: str = "response") -> None:
+        super().__init__(reason)
+        self.stage: str = stage
+        self.reason: str = reason
+
+
+def _is_html_content_type(content_type: str) -> bool:
+    """HTTP Content-Type 헤더가 HTML 웹페이지 형식인지 판별합니다."""
+    mime: str = (content_type or "").split(";", 1)[0].strip().lower()
+    return mime in HTML_CONTENT_TYPES
+
+
+def _looks_like_html_document(file_path: Path) -> bool:
+    """격리 파일의 앞부분(최대 512바이트)을 읽어 HTML 웹페이지 문서인지 판별합니다."""
+    try:
+        with file_path.open("rb") as file_obj:
+            sample: bytes = file_obj.read(512)
+    except OSError:
+        return False
+
+    stripped: bytes = sample.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return any(stripped.startswith(prefix) for prefix in HTML_SNIFF_PREFIXES)
+
 
 def _utc_now_iso() -> str:
     """현재 UTC 시각을 ISO 8601 문자열로 반환합니다.
@@ -601,6 +642,14 @@ class DownloadEngine:
                 filename, has_explicit_ext = _extract_filename_from_response(
                     response, final_url
                 )
+                content_type: str = response.headers.get("Content-Type", "")
+                if _is_html_content_type(content_type) and not has_explicit_ext:
+                    raise DownloadResponseError(
+                        "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
+                        "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
+                        "잠시 후 다시 시도하거나 링크를 확인해 주세요."
+                    )
+
                 staged_file: Path = job_dir / filename
 
                 downloaded_bytes: int = 0
@@ -624,6 +673,14 @@ class DownloadEngine:
                             )
                         file_obj.write(chunk)
 
+                if downloaded_bytes == 0:
+                    if staged_file.exists():
+                        staged_file.unlink()
+                    raise DownloadResponseError(
+                        "서버에서 빈 응답(0바이트)을 반환했습니다. "
+                        "일시적인 서버 오류일 수 있으니 잠시 후 다시 시도해 주세요."
+                    )
+
                 # URL 및 헤더에 확장자가 전혀 없었던 경우에만 매직 넘버 기반 확장자 보정
                 if not has_explicit_ext:
                     detected_ext: str | None = detect_extension_by_magic(staged_file)
@@ -631,6 +688,14 @@ class DownloadEngine:
                         corrected_file: Path = job_dir / f"{staged_file.name}{detected_ext}"
                         staged_file.rename(corrected_file)
                         staged_file = corrected_file
+                    elif _looks_like_html_document(staged_file):
+                        if staged_file.exists():
+                            staged_file.unlink()
+                        raise DownloadResponseError(
+                            "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
+                            "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
+                            "잠시 후 다시 시도하거나 링크를 확인해 주세요."
+                        )
 
                 return staged_file, final_url
             finally:
@@ -1031,6 +1096,28 @@ class DownloadEngine:
                 message=sec_err.reason,
                 final_url=final_url,
                 stage=sec_err.stage,
+            )
+
+        except DownloadResponseError as resp_err:
+            _cleanup_staging_job_dir(job_dir, self.config.staging_dir)
+            self.db.update_cc_item_status(item_id=item_id, status="failed")
+            self._write_jsonl_log(
+                {
+                    "event": "download_failed",
+                    "item_id": item_id,
+                    "download_url": download_url,
+                    "final_url": final_url,
+                    "status": "failed",
+                    "stage": resp_err.stage,
+                    "reason": resp_err.reason,
+                }
+            )
+            return DownloadResult(
+                item_id=item_id,
+                status="failed",
+                message=resp_err.reason,
+                final_url=final_url,
+                stage=resp_err.stage,
             )
 
         except Exception as err:
