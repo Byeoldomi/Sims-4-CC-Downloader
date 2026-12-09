@@ -332,3 +332,149 @@ def test_portable_config_frozen_paths(
         resolve_portable_data_dir()
         == (fake_appdata / "Sims4CCDownloader" / "data").resolve()
     )
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "expected_keyword"),
+    [
+        (
+            b"<html><body>Server busy</body></html>",
+            {"Content-Type": "text/html; charset=utf-8"},
+            "웹페이지(HTML)",
+        ),
+        (
+            b"\n  <!DOCTYPE html><html><head><title>Wait</title></head></html>",
+            {"Content-Type": "application/octet-stream"},
+            "웹페이지(HTML)",
+        ),
+        (
+            b"",
+            {"Content-Type": "application/octet-stream"},
+            "빈 응답(0바이트)",
+        ),
+    ],
+)
+def test_download_html_or_empty_response_reports_failed_not_blocked(
+    tmp_path: Path,
+    body: bytes,
+    headers: dict[str, str],
+    expected_keyword: str,
+) -> None:
+    """서버가 파일 대신 HTML 웹페이지나 빈 응답을 반환하면 보안차단이 아닌 실패 사유로 안내하는지 검증합니다."""
+    dl_url = "https://simfileshare.net/download/1150208/"
+    _, db, _, bridge, _ = _make_test_env(
+        tmp_path,
+        routes={dl_url: _FakeStreamResponse(body, headers=headers)},
+    )
+
+    reg = bridge.register_cc_item(
+        name="Half Bun for Toddlers",
+        creator_name="KiaraZurk",
+        source_url="https://www.patreon.com/posts/1150208",
+        download_url=dl_url,
+        category="hair",
+        sub_folder="CAS/KiaraZurk",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is False
+    assert res["data"]["status"] == "failed"
+    assert res["data"]["stage"] == "response"
+    assert expected_keyword in res["message"]
+
+    saved_item = db.get_cc_item_by_id(item_id)
+    assert saved_item is not None
+    assert saved_item["status"] == "failed"
+
+
+def test_download_valid_dbpf_with_mislabeled_html_content_type_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Content-Type이 text/html로 잘못 지정되어도 실제 본문이 유효한 DBPF(.package)이면 정상 다운로드되는지 검증합니다."""
+    dl_url = "https://simfileshare.net/download/1150208/"
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"VALID_SIMS4_PACKAGE_BODY"
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            dl_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            )
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Half Bun for Toddlers",
+        creator_name="KiaraZurk",
+        source_url="https://www.patreon.com/posts/1150208",
+        download_url=dl_url,
+        category="hair",
+        sub_folder="CAS/KiaraZurk",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert (mods_dir / "CAS" / "KiaraZurk" / "1150208.package").exists()
+
+    saved_item = db.get_cc_item_by_id(item_id)
+    assert saved_item is not None
+    assert saved_item["status"] == "completed"
+
+
+def test_download_explicit_package_url_with_html_vs_forged_binary(
+    tmp_path: Path,
+) -> None:
+    """명시적 .package 확장자 URL에서 HTML 본문은 failed/response, 비HTML 위조 파일은 blocked로 처리되는지 검증합니다."""
+    html_url = "https://edge.forgecdn.net/files/1/2/hair_html_error.package"
+    forged_url = "https://edge.forgecdn.net/files/1/2/hair_forged.package"
+    _, db, _, bridge, _ = _make_test_env(
+        tmp_path,
+        routes={
+            html_url: _FakeStreamResponse(
+                b"<!DOCTYPE html><html><body>Temporary Error</body></html>",
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            forged_url: _FakeStreamResponse(
+                b"MZ\x90\x00FORGED_BINARY_NOT_DBPF",
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+        },
+    )
+
+    reg_html = bridge.register_cc_item(
+        name="HTML Error Hair",
+        creator_name="CreatorA",
+        source_url="https://www.curseforge.com/sims4/mods/html-error",
+        download_url=html_url,
+        category="hair",
+    )
+    assert reg_html["ok"] is True
+    html_item_id: int = reg_html["data"]["item"]["id"]
+
+    res_html = bridge.download_cc_item(html_item_id)
+    assert res_html["ok"] is False
+    assert res_html["data"]["status"] == "failed"
+    assert res_html["data"]["stage"] == "response"
+    assert "웹페이지(HTML)" in res_html["message"]
+    assert db.get_cc_item_by_id(html_item_id)["status"] == "failed"  # type: ignore[index]
+
+    reg_forged = bridge.register_cc_item(
+        name="Forged Binary Hair",
+        creator_name="CreatorB",
+        source_url="https://www.curseforge.com/sims4/mods/forged-binary",
+        download_url=forged_url,
+        category="hair",
+    )
+    assert reg_forged["ok"] is True
+    forged_item_id: int = reg_forged["data"]["item"]["id"]
+
+    res_forged = bridge.download_cc_item(forged_item_id)
+    assert res_forged["ok"] is False
+    assert res_forged["data"]["status"] == "blocked"
+    assert res_forged["data"]["stage"] == "file_integrity"
+    assert db.get_cc_item_by_id(forged_item_id)["status"] == "blocked"  # type: ignore[index]
