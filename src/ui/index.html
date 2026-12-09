@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sims 4 CC Downloader</title>
+  <link rel="preconnect" href="https://hangeul.pstatic.net" />
+  <link rel="stylesheet" href="https://hangeul.pstatic.net/hangeul_static/css/nanum-square-round.css" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 1. 상단 헤더 카드 -->
+    <header class="card header-card">
+      <div class="brand-group">
+        <div class="plumbob-badge" aria-hidden="true">
+          <svg viewBox="0 0 40 48" class="plumbob-svg" fill="none">
+            <polygon points="20,2 35,24 20,46 5,24" fill="#22C55E" />
+            <polygon points="20,2 28,24 20,46 12,24" fill="#4ADE80" />
+            <polygon points="20,2 35,24 20,24" fill="#86EFAC" opacity="0.55" />
+            <polygon points="20,24 5,24 20,46" fill="#15803D" opacity="0.35" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Sims 4 CC Downloader</h1>
+          <p class="subtitle">3중 보안 검증으로 안전하게 관리하는 심즈 4 커스텀 콘텐츠 보관함</p>
+        </div>
+      </div>
+
+      <div class="mods-folder-area">
+        <div id="modsPathBadge" class="path-badge path-badge--unset" title="현재 설정된 심즈 4 Mods 폴더 경로">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4a1.5 1.5 0 0 1 1.15.54l1.1 1.32a1.5 1.5 0 0 0 1.15.54H16A1.5 1.5 0 0 1 17.5 7.9v6.6A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+          </svg>
+          <span id="modsPathText" class="path-text">Mods 폴더를 지정해 주세요</span>
+        </div>
+
+        <button id="selectModsBtn" type="button" class="pill-btn pill-btn--energized">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3.2l1.4 1.6h6.4A1.5 1.5 0 0 1 17 8.1v6.4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+            <path d="M10 9.5v4M8 11.5h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+          <span>Mods 폴더 선택</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 2. CC 수동 등록 카드 -->
+    <section class="card register-card" aria-labelledby="registerHeading">
+      <div class="section-header">
+        <div class="section-title-wrap">
+          <span class="mini-dot mini-dot--energized" aria-hidden="true"></span>
+          <h2 id="registerHeading">새 CC 항목 등록</h2>
+        </div>
+        <span class="section-hint">공식 공개 배포글과 HTTPS 다운로드 링크만 등록해 주세요</span>
+      </div>
+
+      <form id="ccRegisterForm" class="register-form" novalidate>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">CC 이름 <strong class="req">*</strong></span>
+            <input id="ccName" name="name" type="text" placeholder="예: Cozy Wave Hair" required />
+          </label>
+
+          <label class="field">
+            <span class="field-label">제작자 <strong class="req">*</strong></span>
+            <input id="creatorName" name="creator_name" type="text" placeholder="예: SimCreator" required />
+          </label>
+
+          <label class="field">
+            <span class="field-label">유형</span>
+            <select id="ccCategory" name="category">
+              <option value="hair">헤어 (Hair)</option>
+              <option value="clothes">의상 (Clothes)</option>
+              <option value="makeup">메이크업 (Makeup)</option>
+              <option value="furniture">가구 (Furniture)</option>
+              <option value="build">건축 (Build)</option>
+              <option value="etc">기타 (Etc)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span class="field-label">하위 폴더 (선택)</span>
+            <input id="subFolder" name="sub_folder" type="text" placeholder="예: Hair/SimCreator" />
+          </label>
+
+          <label class="field field--wide">
+            <span class="field-label">배포글 URL <strong class="req">*</strong></span>
+            <input id="sourceUrl" name="source_url" type="url" placeholder="https://..." required />
+          </label>
+
+          <label class="field field--wide">
+            <span class="field-label">다운로드 URL <strong class="req">*</strong></span>
+            <input id="downloadUrl" name="download_url" type="url" placeholder="https://..." required />
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button id="registerSubmitBtn" type="submit" class="pill-btn pill-btn--energized">
+            <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.7" />
+              <path d="M10 6.8v6.4M6.8 10h6.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+            <span>CC 목록에 등록</span>
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 3. 무드렛 필터 바 -->
+    <section class="card filter-card" aria-label="무드렛 상태 및 유형 필터">
+      <div class="filter-row">
+        <span class="filter-group-label">무드렛 상태</span>
+        <div id="statusFilterGroup" class="pill-group" role="group" aria-label="상태 필터">
+          <button type="button" class="filter-pill is-active" data-status="all">
+            <span>전체</span>
+            <span class="pill-count" data-count-status="all">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--inspired" data-status="pending">
+            <span>대기</span>
+            <span class="pill-count" data-count-status="pending">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--focused" data-status="downloading">
+            <span>진행중</span>
+            <span class="pill-count" data-count-status="downloading">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--happy" data-status="completed">
+            <span>완료</span>
+            <span class="pill-count" data-count-status="completed">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--uncomfortable" data-status="blocked">
+            <span>보안차단</span>
+            <span class="pill-count" data-count-status="blocked">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--uncomfortable" data-status="failed">
+            <span>실패</span>
+            <span class="pill-count" data-count-status="failed">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="filter-divider"></div>
+
+      <div class="filter-row">
+        <span class="filter-group-label">CC 유형</span>
+        <div id="categoryFilterGroup" class="pill-group" role="group" aria-label="유형 필터">
+          <button type="button" class="filter-pill is-active" data-category="all">전체</button>
+          <button type="button" class="filter-pill" data-category="hair">헤어</button>
+          <button type="button" class="filter-pill" data-category="clothes">의상</button>
+          <button type="button" class="filter-pill" data-category="makeup">메이크업</button>
+          <button type="button" class="filter-pill" data-category="furniture">가구</button>
+          <button type="button" class="filter-pill" data-category="build">건축</button>
+          <button type="button" class="filter-pill" data-category="etc">기타</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. CC 리스트 카드 -->
+    <main class="card list-card" aria-labelledby="listHeading">
+      <div class="section-header">
+        <div class="section-title-wrap">
+          <span class="mini-dot mini-dot--happy" aria-hidden="true"></span>
+          <h2 id="listHeading">등록된 CC 목록</h2>
+          <span id="visibleCountBadge" class="count-chip">0개</span>
+        </div>
+        <button id="refreshListBtn" type="button" class="pill-btn pill-btn--ghost">
+          <svg viewBox="0 0 20 20" class="icon-sm" fill="none" aria-hidden="true">
+            <path d="M16 10a6 6 0 1 1-1.76-4.24M16 4.5v3.25h-3.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>새로고침</span>
+        </button>
+      </div>
+
+      <div class="table-wrap">
+        <table class="cc-table">
+          <thead>
+            <tr>
+              <th>CC 이름</th>
+              <th>제작자</th>
+              <th>다운로드 링크</th>
+              <th>유형</th>
+              <th>상태 (무드렛)</th>
+              <th class="col-action">다운로드</th>
+            </tr>
+          </thead>
+          <tbody id="ccTableBody">
+            <!-- JavaScript에서 동적으로 렌더링 -->
+          </tbody>
+        </table>
+
+        <div id="emptyState" class="empty-state" hidden>
+          <svg viewBox="0 0 64 64" class="empty-svg" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="28" fill="#E0F2FE" />
+            <polygon points="32,14 43,32 32,50 21,32" fill="#0EA5E9" />
+            <polygon points="32,14 38,32 32,50 26,32" fill="#38BDF8" />
+          </svg>
+          <p class="empty-title">표시할 CC 항목이 아직 없습니다</p>
+          <p class="empty-desc">위 등록 카드에서 심즈 4 CC 정보를 추가하거나 필터 조건을 변경해 보세요.</p>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 실시간 상태 토스트 컨테이너 -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
