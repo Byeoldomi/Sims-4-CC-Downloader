@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import html
 import json
 import os
 from pathlib import Path
@@ -87,10 +88,23 @@ HTML_SNIFF_PREFIXES: tuple[bytes, ...] = (
 class DownloadResponseError(Exception):
     """서버가 실제 CC 파일 대신 웹페이지(HTML)나 빈 응답 등 비정상 응답을 반환했을 때 발생하는 예외."""
 
-    def __init__(self, reason: str, stage: str = "response") -> None:
+    def __init__(
+        self,
+        reason: str,
+        stage: str = "response",
+        *,
+        content_type: str = "",
+        response_title: str = "",
+        response_preview: str = "",
+        final_url: str | None = None,
+    ) -> None:
         super().__init__(reason)
         self.stage: str = stage
         self.reason: str = reason
+        self.content_type: str = content_type
+        self.response_title: str = response_title
+        self.response_preview: str = response_preview
+        self.final_url: str | None = final_url
 
 
 def _is_html_content_type(content_type: str) -> bool:
@@ -109,6 +123,32 @@ def _looks_like_html_document(file_path: Path) -> bool:
 
     stripped: bytes = sample.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
     return any(stripped.startswith(prefix) for prefix in HTML_SNIFF_PREFIXES)
+
+
+def _extract_html_diagnostics(file_path: Path) -> tuple[str, str]:
+    """HTML 응답 파일에서 진단용 페이지 제목(<title>)과 앞부분 텍스트 요약을 추출합니다."""
+    try:
+        with file_path.open("rb") as file_obj:
+            raw: bytes = file_obj.read(4096)
+    except OSError:
+        return "", ""
+
+    text: str = raw.decode("utf-8", errors="replace")
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", text, flags=re.IGNORECASE | re.DOTALL)
+    response_title: str = ""
+    if title_match:
+        response_title = re.sub(r"\s+", " ", html.unescape(title_match.group(1))).strip()[:120]
+
+    # script/style 블록과 HTML 태그를 제거해 사람이 읽을 수 있는 앞부분 텍스트만 추출
+    without_scripts: str = re.sub(
+        r"<(script|style)[^>]*>.*?</\1>",
+        " ",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    plain: str = re.sub(r"<[^>]+>", " ", without_scripts)
+    response_preview: str = re.sub(r"\s+", " ", html.unescape(plain)).strip()[:200]
+    return response_title, response_preview
 
 
 def _utc_now_iso() -> str:
@@ -671,7 +711,9 @@ class DownloadEngine:
                         staged_file.unlink()
                     raise DownloadResponseError(
                         "서버에서 빈 응답(0바이트)을 반환했습니다. "
-                        "일시적인 서버 오류일 수 있으니 잠시 후 다시 시도해 주세요."
+                        "일시적인 서버 오류일 수 있으니 잠시 후 다시 시도해 주세요.",
+                        content_type=content_type,
+                        final_url=final_url,
                     )
 
                 detected_ext: str | None = detect_extension_by_magic(staged_file)
@@ -686,12 +728,19 @@ class DownloadEngine:
                     _looks_like_html_document(staged_file)
                     or (not has_explicit_ext and _is_html_content_type(content_type))
                 ):
+                    response_title, response_preview = _extract_html_diagnostics(
+                        staged_file
+                    )
                     if staged_file.exists():
                         staged_file.unlink()
                     raise DownloadResponseError(
                         "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
                         "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
-                        "잠시 후 다시 시도하거나 링크를 확인해 주세요."
+                        "잠시 후 다시 시도하거나 링크를 확인해 주세요.",
+                        content_type=content_type,
+                        response_title=response_title,
+                        response_preview=response_preview,
+                        final_url=final_url,
                     )
 
                 return staged_file, final_url
@@ -1098,14 +1147,18 @@ class DownloadEngine:
         except DownloadResponseError as resp_err:
             _cleanup_staging_job_dir(job_dir, self.config.staging_dir)
             self.db.update_cc_item_status(item_id=item_id, status="failed")
+            resolved_final_url: str | None = resp_err.final_url or final_url
             self._write_jsonl_log(
                 {
                     "event": "download_failed",
                     "item_id": item_id,
                     "download_url": download_url,
-                    "final_url": final_url,
+                    "final_url": resolved_final_url,
                     "status": "failed",
                     "stage": resp_err.stage,
+                    "content_type": resp_err.content_type,
+                    "response_title": resp_err.response_title,
+                    "response_preview": resp_err.response_preview,
                     "reason": resp_err.reason,
                 }
             )
@@ -1113,7 +1166,7 @@ class DownloadEngine:
                 item_id=item_id,
                 status="failed",
                 message=resp_err.reason,
-                final_url=final_url,
+                final_url=resolved_final_url,
                 stage=resp_err.stage,
             )
 

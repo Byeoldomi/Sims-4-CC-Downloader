@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -362,7 +363,7 @@ def test_download_html_or_empty_response_reports_failed_not_blocked(
 ) -> None:
     """서버가 파일 대신 HTML 웹페이지나 빈 응답을 반환하면 보안차단이 아닌 실패 사유로 안내하는지 검증합니다."""
     dl_url = "https://simfileshare.net/download/1150208/"
-    _, db, _, bridge, _ = _make_test_env(
+    cfg, db, _, bridge, _ = _make_test_env(
         tmp_path,
         routes={dl_url: _FakeStreamResponse(body, headers=headers)},
     )
@@ -387,6 +388,16 @@ def test_download_html_or_empty_response_reports_failed_not_blocked(
     saved_item = db.get_cc_item_by_id(item_id)
     assert saved_item is not None
     assert saved_item["status"] == "failed"
+
+    log_files = list(cfg.logs_dir.glob("download_*.jsonl"))
+    assert len(log_files) == 1
+    log_record = json.loads(log_files[0].read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert log_record["final_url"] == dl_url
+    assert log_record["content_type"] == headers["Content-Type"]
+    if b"<title>Wait</title>" in body:
+        assert log_record["response_title"] == "Wait"
+    if b"Server busy" in body:
+        assert "Server busy" in log_record["response_preview"]
 
 
 def test_download_valid_dbpf_with_mislabeled_html_content_type_succeeds(
