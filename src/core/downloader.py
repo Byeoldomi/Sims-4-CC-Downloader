@@ -643,13 +643,6 @@ class DownloadEngine:
                     response, final_url
                 )
                 content_type: str = response.headers.get("Content-Type", "")
-                if _is_html_content_type(content_type) and not has_explicit_ext:
-                    raise DownloadResponseError(
-                        "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
-                        "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
-                        "잠시 후 다시 시도하거나 링크를 확인해 주세요."
-                    )
-
                 staged_file: Path = job_dir / filename
 
                 downloaded_bytes: int = 0
@@ -681,21 +674,25 @@ class DownloadEngine:
                         "일시적인 서버 오류일 수 있으니 잠시 후 다시 시도해 주세요."
                     )
 
+                detected_ext: str | None = detect_extension_by_magic(staged_file)
                 # URL 및 헤더에 확장자가 전혀 없었던 경우에만 매직 넘버 기반 확장자 보정
-                if not has_explicit_ext:
-                    detected_ext: str | None = detect_extension_by_magic(staged_file)
-                    if detected_ext is not None:
-                        corrected_file: Path = job_dir / f"{staged_file.name}{detected_ext}"
-                        staged_file.rename(corrected_file)
-                        staged_file = corrected_file
-                    elif _looks_like_html_document(staged_file):
-                        if staged_file.exists():
-                            staged_file.unlink()
-                        raise DownloadResponseError(
-                            "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
-                            "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
-                            "잠시 후 다시 시도하거나 링크를 확인해 주세요."
-                        )
+                if not has_explicit_ext and detected_ext is not None:
+                    corrected_file: Path = job_dir / f"{staged_file.name}{detected_ext}"
+                    staged_file.rename(corrected_file)
+                    staged_file = corrected_file
+
+                # 실제 본문이 유효한 .package/.zip이 아니면서 HTML 웹페이지인 경우 실패 사유로 안내
+                if detected_ext is None and (
+                    _looks_like_html_document(staged_file)
+                    or (not has_explicit_ext and _is_html_content_type(content_type))
+                ):
+                    if staged_file.exists():
+                        staged_file.unlink()
+                    raise DownloadResponseError(
+                        "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
+                        "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
+                        "잠시 후 다시 시도하거나 링크를 확인해 주세요."
+                    )
 
                 return staged_file, final_url
             finally:
