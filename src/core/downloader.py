@@ -10,6 +10,7 @@ security.py의 1~3단계 보안 검증(.package 단독 허용, .ts4script 원천
 
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -113,6 +114,18 @@ GOOGLE_DRIVE_LOGIN_REQUIRED_GUIDE: str = (
     "구글 드라이브 파일이 비공개 상태이거나 로그인이 필요합니다. "
     "공유 설정이 '링크가 있는 모든 사용자'로 공개된 파일인지 확인해 주세요."
 )
+MEDIAFIRE_FOLDER_PATH_PATTERN: re.Pattern[str] = re.compile(
+    r"^/folder(?:/|$)", flags=re.IGNORECASE
+)
+MEDIAFIRE_DIRECT_HOST_PATTERN: re.Pattern[str] = re.compile(
+    r"^download\d*\.mediafire\.com$", flags=re.IGNORECASE
+)
+MEDIAFIRE_HTML_MAX_READ_BYTES: int = 1024 * 1024  # 1MB
+MEDIAFIRE_FOLDER_URL_GUIDE: str = (
+    "MediaFire 폴더 주소는 직접 다운로드할 수 없습니다. "
+    "폴더 안의 개별 CC 파일(.package 또는 .zip)을 열어 "
+    "파일 공유 링크를 다운로드 URL에 입력해 주세요."
+)
 
 
 def is_patreon_post_url(url: str) -> bool:
@@ -138,6 +151,20 @@ def _is_google_accounts_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
     hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
     return hostname == "accounts.google.com"
+
+
+def _is_mediafire_host(hostname: str) -> bool:
+    """호스트명이 MediaFire 공식 도메인(mediafire.com 및 하위 도메인)인지 판별합니다."""
+    normalized: str = (hostname or "").strip().lower().rstrip(".")
+    return normalized == "mediafire.com" or normalized.endswith(".mediafire.com")
+
+
+def is_mediafire_folder_url(url: str) -> bool:
+    """주어진 URL이 단일 파일이 아닌 MediaFire 폴더 주소인지 판별합니다."""
+    parsed = urlparse((url or "").strip())
+    if not _is_mediafire_host(parsed.hostname or ""):
+        return False
+    return bool(MEDIAFIRE_FOLDER_PATH_PATTERN.match(parsed.path))
 
 
 def _build_google_drive_direct_download_url(url: str) -> str | None:
@@ -288,6 +315,137 @@ def _build_simfileshare_direct_download_url(final_url: str) -> str | None:
     return urlunparse(
         (parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, "")
     )
+
+
+def _normalize_mediafire_direct_url(raw_url: str, base_url: str) -> str | None:
+    """MediaFire HTML에서 추출한 후보 다운로드 URL을 정규화하고 도메인 안전성을 확인합니다."""
+    cleaned: str = (raw_url or "").strip()
+    if not cleaned or cleaned.startswith("#"):
+        return None
+    lower_cleaned: str = cleaned.lower()
+    if lower_cleaned.startswith(("javascript:", "mailto:", "data:")):
+        return None
+
+    joined: str = urljoin(base_url, cleaned)
+    parsed = urlparse(joined)
+    scheme: str = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+
+    hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not _is_mediafire_host(hostname):
+        return None
+
+    # MediaFire 파일 전송 서버가 http://로 표기된 경우 HTTPS 보안 정책에 맞춰 https://로 승격
+    if scheme == "http":
+        joined = urlunparse(
+            (
+                "https",
+                parsed.netloc,
+                parsed.path,
+                parsed.params,
+                parsed.query,
+                "",
+            )
+        )
+    elif parsed.fragment:
+        joined = urlunparse(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                parsed.params,
+                parsed.query,
+                "",
+            )
+        )
+
+    if joined == base_url:
+        return None
+    return joined
+
+
+def _decode_mediafire_scrambled_url(encoded_value: str) -> str:
+    """MediaFire 다운로드 버튼의 Base64 인코딩 속성(data-scrambled-url)을 안전하게 복원합니다."""
+    cleaned: str = (encoded_value or "").strip()
+    if not cleaned:
+        return ""
+    padded: str = cleaned + ("=" * ((4 - len(cleaned) % 4) % 4))
+    try:
+        decoded_bytes: bytes = base64.b64decode(padded.encode("ascii"), validate=False)
+        return decoded_bytes.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+
+
+class _MediaFireDownloadLinkParser(HTMLParser):
+    """MediaFire 파일 안내 HTML 페이지에서 실제 파일 서버(download*.mediafire.com) 링크를 추출합니다."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__()
+        self._base_url: str = base_url
+        self.primary_url: str | None = None
+        self.fallback_url: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a" or self.primary_url is not None:
+            return
+
+        attr_map: dict[str, str] = {
+            k.lower(): (v or "").strip() for k, v in attrs if k
+        }
+        elem_id: str = attr_map.get("id", "").lower()
+        aria_label: str = attr_map.get("aria-label", "").lower()
+        classes: set[str] = set(attr_map.get("class", "").lower().split())
+        href: str = attr_map.get("href", "")
+        scrambled: str = attr_map.get("data-scrambled-url", "")
+
+        is_download_button: bool = elem_id == "downloadbutton"
+        is_download_hint: bool = (
+            aria_label == "download file" or "popsok" in classes
+        )
+
+        candidates: list[str] = []
+        if href:
+            candidates.append(href)
+        if scrambled:
+            decoded_scrambled: str = _decode_mediafire_scrambled_url(scrambled)
+            if decoded_scrambled:
+                candidates.append(decoded_scrambled)
+
+        for raw_candidate in candidates:
+            normalized: str | None = _normalize_mediafire_direct_url(
+                raw_candidate, self._base_url
+            )
+            if normalized is None:
+                continue
+            cand_host: str = (
+                (urlparse(normalized).hostname or "").strip().lower().rstrip(".")
+            )
+            if is_download_button:
+                self.primary_url = normalized
+                return
+            if self.fallback_url is None and (
+                is_download_hint or bool(MEDIAFIRE_DIRECT_HOST_PATTERN.match(cand_host))
+            ):
+                self.fallback_url = normalized
+
+
+def _extract_mediafire_direct_download_url(file_path: Path, final_url: str) -> str | None:
+    """MediaFire 파일 안내 HTML 페이지에서 실제 직접 다운로드 URL을 추출합니다."""
+    parsed_final = urlparse(final_url)
+    if not _is_mediafire_host(parsed_final.hostname or ""):
+        return None
+
+    try:
+        with file_path.open("rb") as file_obj:
+            raw: bytes = file_obj.read(MEDIAFIRE_HTML_MAX_READ_BYTES)
+    except OSError:
+        return None
+
+    parser = _MediaFireDownloadLinkParser(base_url=final_url)
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    return parser.primary_url or parser.fallback_url
 
 
 class DownloadResponseError(Exception):
@@ -861,6 +1019,11 @@ class DownloadEngine:
                 GOOGLE_DRIVE_FOLDER_URL_GUIDE,
                 final_url=current_url,
             )
+        if is_mediafire_folder_url(current_url):
+            raise DownloadResponseError(
+                MEDIAFIRE_FOLDER_URL_GUIDE,
+                final_url=current_url,
+            )
         gdrive_direct_url: str | None = _build_google_drive_direct_download_url(
             current_url
         )
@@ -917,6 +1080,11 @@ class DownloadEngine:
                     if is_google_drive_folder_url(current_url):
                         raise DownloadResponseError(
                             GOOGLE_DRIVE_FOLDER_URL_GUIDE,
+                            final_url=current_url,
+                        )
+                    if is_mediafire_folder_url(current_url):
+                        raise DownloadResponseError(
+                            MEDIAFIRE_FOLDER_URL_GUIDE,
                             final_url=current_url,
                         )
                     redirected_gdrive_direct: str | None = (
@@ -1003,6 +1171,9 @@ class DownloadEngine:
                         candidate_retry_url: str | None = (
                             _build_simfileshare_direct_download_url(final_url)
                             or _extract_google_drive_confirm_url(staged_file, final_url)
+                            or _extract_mediafire_direct_download_url(
+                                staged_file, final_url
+                            )
                         )
                         if candidate_retry_url is not None:
                             if staged_file.exists():
