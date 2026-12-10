@@ -17,7 +17,9 @@ from src.core.collector import ExtractedMetadata, MetadataCollector
 from src.core.downloader import (
     DownloadEngine,
     DownloadResult,
+    GOOGLE_DRIVE_FOLDER_URL_GUIDE,
     PATREON_POST_DOWNLOAD_URL_GUIDE,
+    is_google_drive_folder_url,
     is_patreon_post_url,
 )
 from src.core.security import (
@@ -308,6 +310,8 @@ class ApiBridge:
         )
         if is_patreon_post_url(validated_download):
             raise ValueError(PATREON_POST_DOWNLOAD_URL_GUIDE)
+        if is_google_drive_folder_url(validated_download):
+            raise ValueError(GOOGLE_DRIVE_FOLDER_URL_GUIDE)
 
         dl_path_lower: str = urlparse(validated_download).path.lower()
         if dl_path_lower.endswith(".ts4script"):

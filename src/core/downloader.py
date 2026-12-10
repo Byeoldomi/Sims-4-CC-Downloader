@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import html
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ import shutil
 import threading
 from typing import Any, Iterator
 import unicodedata
-from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 import uuid
 
 import requests
@@ -93,6 +94,25 @@ PATREON_POST_DOWNLOAD_URL_GUIDE: str = (
     "게시글 안의 첨부파일에서 마우스 오른쪽 클릭 후 '링크 주소 복사'로 얻은 "
     "직접 링크(예: patreon.com/file?h=...)를 다운로드 URL에 입력해 주세요."
 )
+GOOGLE_DRIVE_FILE_PATH_PATTERN: re.Pattern[str] = re.compile(
+    r"^/file/(?:u/\d+/)?d/([A-Za-z0-9_-]+)(?:/.*)?$"
+)
+GOOGLE_DRIVE_FOLDER_PATH_PATTERN: re.Pattern[str] = re.compile(
+    r"^/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]+)(?:/.*)?$"
+)
+GOOGLE_DRIVE_FILE_ID_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]{10,}$")
+GOOGLE_DRIVE_HOSTS: frozenset[str] = frozenset(
+    {"drive.google.com", "drive.usercontent.google.com"}
+)
+GOOGLE_DRIVE_FOLDER_URL_GUIDE: str = (
+    "구글 드라이브 폴더 주소는 직접 다운로드할 수 없습니다. "
+    "폴더 안의 개별 CC 파일(.package 또는 .zip)을 열어 "
+    "파일 공유 링크를 다운로드 URL에 입력해 주세요."
+)
+GOOGLE_DRIVE_LOGIN_REQUIRED_GUIDE: str = (
+    "구글 드라이브 파일이 비공개 상태이거나 로그인이 필요합니다. "
+    "공유 설정이 '링크가 있는 모든 사용자'로 공개된 파일인지 확인해 주세요."
+)
 
 
 def is_patreon_post_url(url: str) -> bool:
@@ -102,6 +122,151 @@ def is_patreon_post_url(url: str) -> bool:
     if hostname != "patreon.com" and not hostname.endswith(".patreon.com"):
         return False
     return bool(PATREON_POST_PATH_PATTERN.match(parsed.path))
+
+
+def is_google_drive_folder_url(url: str) -> bool:
+    """주어진 URL이 단일 파일이 아닌 구글 드라이브 폴더 주소인지 판별합니다."""
+    parsed = urlparse((url or "").strip())
+    hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
+    if hostname != "drive.google.com":
+        return False
+    return bool(GOOGLE_DRIVE_FOLDER_PATH_PATTERN.match(parsed.path))
+
+
+def _is_google_accounts_url(url: str) -> bool:
+    """주어진 URL이 구글 로그인(accounts.google.com) 페이지인지 판별합니다."""
+    parsed = urlparse((url or "").strip())
+    hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
+    return hostname == "accounts.google.com"
+
+
+def _build_google_drive_direct_download_url(url: str) -> str | None:
+    """구글 드라이브 파일 보기/공유 링크를 직접 다운로드 주소(/uc?export=download&id=...)로 변환합니다.
+
+    지원 형식:
+    - https://drive.google.com/file/d/<FILE_ID>/view(?usp=sharing&resourcekey=...)
+    - https://drive.google.com/file/u/<N>/d/<FILE_ID>/view
+    - https://drive.google.com/open?id=<FILE_ID>
+    - https://drive.google.com/uc?id=<FILE_ID> (export=download 누락 시)
+
+    이미 직접 다운로드 주소(/uc?export=download&id=...)이거나 파일 링크가 아니면 None을 반환합니다.
+    """
+    parsed = urlparse((url or "").strip())
+    hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
+    if hostname != "drive.google.com":
+        return None
+
+    query_params = parse_qs(parsed.query, keep_blank_values=True)
+    file_id: str = ""
+
+    file_match = GOOGLE_DRIVE_FILE_PATH_PATTERN.match(parsed.path)
+    if file_match:
+        file_id = file_match.group(1).strip()
+    elif parsed.path.rstrip("/") == "/open":
+        file_id = (query_params.get("id") or [""])[0].strip()
+    elif parsed.path.rstrip("/") == "/uc":
+        export_vals = [v.strip().lower() for v in query_params.get("export", [])]
+        if "download" in export_vals:
+            return None
+        file_id = (query_params.get("id") or [""])[0].strip()
+    else:
+        return None
+
+    if not GOOGLE_DRIVE_FILE_ID_PATTERN.match(file_id):
+        return None
+
+    direct_params: list[tuple[str, str]] = [("export", "download"), ("id", file_id)]
+    resourcekey: str = (query_params.get("resourcekey") or [""])[0].strip()
+    if resourcekey:
+        direct_params.append(("resourcekey", resourcekey))
+    return f"https://drive.google.com/uc?{urlencode(direct_params)}"
+
+
+class _GoogleDriveConfirmFormParser(HTMLParser):
+    """구글 드라이브 바이러스 검사 안내 HTML 페이지에서 다운로드 확인 폼 정보를 추출합니다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_target_form: bool = False
+        self.form_action: str = ""
+        self.hidden_inputs: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower_tag: str = tag.lower()
+        attr_map: dict[str, str] = {
+            k.lower(): (v or "").strip() for k, v in attrs if k
+        }
+        if lower_tag == "form" and not self.form_action:
+            form_id: str = attr_map.get("id", "").lower()
+            action: str = attr_map.get("action", "")
+            action_lower: str = action.lower()
+            is_drive_download_form: bool = form_id == "download-form" or (
+                bool(action)
+                and (
+                    "drive.usercontent.google.com/download" in action_lower
+                    or "drive.google.com/uc" in action_lower
+                    or action_lower.startswith("/download")
+                    or action_lower.startswith("/uc")
+                )
+            )
+            if is_drive_download_form and action:
+                self._in_target_form = True
+                self.form_action = html.unescape(action)
+        elif lower_tag == "input" and self._in_target_form:
+            input_type: str = attr_map.get("type", "").lower()
+            name: str = attr_map.get("name", "")
+            value: str = attr_map.get("value", "")
+            if input_type == "hidden" and name:
+                self.hidden_inputs.append((name, html.unescape(value)))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form" and self._in_target_form:
+            self._in_target_form = False
+
+
+def _extract_google_drive_confirm_url(file_path: Path, final_url: str) -> str | None:
+    """구글 드라이브 대용량 파일 바이러스 검사 안내 HTML에서 실제 확인 다운로드 URL을 추출합니다."""
+    parsed_final = urlparse(final_url)
+    hostname: str = (parsed_final.hostname or "").strip().lower().rstrip(".")
+    if hostname not in GOOGLE_DRIVE_HOSTS:
+        return None
+
+    try:
+        with file_path.open("rb") as file_obj:
+            raw: bytes = file_obj.read(65536)
+    except OSError:
+        return None
+
+    parser = _GoogleDriveConfirmFormParser()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    if not parser.form_action or not parser.hidden_inputs:
+        return None
+
+    hidden_keys: set[str] = {k.lower() for k, _ in parser.hidden_inputs}
+    if "id" not in hidden_keys and "confirm" not in hidden_keys:
+        return None
+
+    action_url: str = urljoin(final_url, parser.form_action)
+    parsed_action = urlparse(action_url)
+    merged_params: dict[str, str] = dict(
+        parse_qsl(parsed_action.query, keep_blank_values=True)
+    )
+    for key, val in parser.hidden_inputs:
+        merged_params[key] = val
+
+    confirm_url: str = urlunparse(
+        (
+            parsed_action.scheme,
+            parsed_action.netloc,
+            parsed_action.path,
+            parsed_action.params,
+            urlencode(list(merged_params.items())),
+            "",
+        )
+    )
+    if confirm_url == final_url:
+        return None
+    return confirm_url
 
 
 def _build_simfileshare_direct_download_url(final_url: str) -> str | None:
@@ -660,19 +825,20 @@ class DownloadEngine:
         url: str,
         job_dir: Path,
         *,
-        _allow_simfileshare_dl_retry: bool = True,
+        _allow_direct_retry: bool = True,
     ) -> tuple[Path, str]:
         """리다이렉트 전 구간·DNS IP를 검증하며 격리 폴더로 스트리밍 다운로드합니다.
 
         응답 헤더나 URL에 확장자가 없는 경우, 다운로드된 격리 파일의 매직 넘버(DBPF/PK)를
         확인하여 .package 또는 .zip 확장자를 안전하게 보정합니다.
-        SimFileShare 다운로드 경로(/download/<id>/)가 중간 안내 HTML 페이지를 반환한 경우에는
-        보안 검증을 거쳐 동일 경로의 직접 다운로드 주소(?dl)로 1회 자동 재시도합니다.
+        구글 드라이브 파일 보기 링크(/file/d/<id>/view 등)는 직접 다운로드 주소(/uc?export=download)로
+        자동 변환하며, SimFileShare 안내 페이지(?dl) 또는 구글 드라이브 대용량 바이러스 검사
+        확인 HTML 페이지가 반환된 경우에는 보안 검증을 거쳐 1회 자동 재시도합니다.
 
         Args:
             url: 최초 다운로드 URL.
             job_dir: 임시 격리 작업 디렉터리 경로.
-            _allow_simfileshare_dl_retry: SimFileShare ?dl 직접 다운로드 1회 재시도 허용 여부.
+            _allow_direct_retry: SimFileShare ?dl 또는 구글 드라이브 확인 링크 1회 재시도 허용 여부.
 
         Returns:
             (격리 폴더에 저장된 파일 경로, 최종 목적지 URL) 튜플.
@@ -689,6 +855,18 @@ class DownloadEngine:
             raise DownloadResponseError(
                 PATREON_POST_DOWNLOAD_URL_GUIDE,
                 final_url=current_url,
+            )
+        if is_google_drive_folder_url(current_url):
+            raise DownloadResponseError(
+                GOOGLE_DRIVE_FOLDER_URL_GUIDE,
+                final_url=current_url,
+            )
+        gdrive_direct_url: str | None = _build_google_drive_direct_download_url(
+            current_url
+        )
+        if gdrive_direct_url is not None:
+            current_url = self.validator.validate_url(
+                gdrive_direct_url, verify_dns=self.verify_dns
             )
         visited_urls: list[str] = [current_url]
         max_download_bytes: int = self.db.get_max_zip_size_mb() * BYTES_PER_MEGABYTE
@@ -718,12 +896,27 @@ class DownloadEngine:
                             "리다이렉트 응답에 이동할 Location 헤더가 누락되었습니다."
                         )
                     next_url: str = urljoin(current_url, location.strip())
+                    current_host: str = (
+                        (urlparse(current_url).hostname or "").strip().lower().rstrip(".")
+                    )
+                    if current_host in GOOGLE_DRIVE_HOSTS and _is_google_accounts_url(
+                        next_url
+                    ):
+                        raise DownloadResponseError(
+                            GOOGLE_DRIVE_LOGIN_REQUIRED_GUIDE,
+                            final_url=next_url,
+                        )
                     current_url = self.validator.validate_url(
                         next_url, verify_dns=self.verify_dns
                     )
                     if is_patreon_post_url(current_url):
                         raise DownloadResponseError(
                             PATREON_POST_DOWNLOAD_URL_GUIDE,
+                            final_url=current_url,
+                        )
+                    if is_google_drive_folder_url(current_url):
+                        raise DownloadResponseError(
+                            GOOGLE_DRIVE_FOLDER_URL_GUIDE,
                             final_url=current_url,
                         )
                     visited_urls.append(current_url)
@@ -799,14 +992,15 @@ class DownloadEngine:
                         or (not has_explicit_ext and _is_html_content_type(content_type))
                     )
                 ):
-                    if _allow_simfileshare_dl_retry:
+                    if _allow_direct_retry:
                         candidate_retry_url: str | None = (
                             _build_simfileshare_direct_download_url(final_url)
+                            or _extract_google_drive_confirm_url(staged_file, final_url)
                         )
                         if candidate_retry_url is not None:
                             if staged_file.exists():
                                 staged_file.unlink()
-                            # 현재 응답/세션을 닫은 뒤 블록 밖에서 ?dl 주소로 1회 재시도
+                            # 현재 응답/세션을 닫은 뒤 블록 밖에서 직접 다운로드 주소로 1회 재시도
                             retry_direct_url = candidate_retry_url
 
                     if retry_direct_url is None:
@@ -833,7 +1027,7 @@ class DownloadEngine:
             return self._download_with_redirect_validation(
                 url=retry_direct_url,
                 job_dir=job_dir,
-                _allow_simfileshare_dl_retry=False,
+                _allow_direct_retry=False,
             )
 
         raise DownloadResponseError(
