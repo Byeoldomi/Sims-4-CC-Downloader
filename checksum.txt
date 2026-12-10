@@ -1,4 +1,4 @@
 # Sims 4 CC Downloader (v0.1.0.exe) SHA-256 Checksum
-# File: Sims4_CC_Downloader_v0.1.0.exe (17.87 MB / 18,733,913 bytes)
-# Generated: 2026-12-10 05:15:29 UTC
-fdd400518c3c98852b64cc7f24f57034355602627b9ccf24243a300b0e51d97f  Sims4_CC_Downloader_v0.1.0.exe
+# File: Sims4_CC_Downloader_v0.1.0.exe (17.87 MB / 18,739,219 bytes)
+# Generated: 2026-12-10 10:31:26 UTC
+c61d1f6efdc5dc72bcc26a23c059d60153d8249bc4d19f6f0b86420f2147cd4d  Sims4_CC_Downloader_v0.1.0.exe

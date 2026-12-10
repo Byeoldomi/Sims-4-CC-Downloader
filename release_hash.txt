@@ -2,16 +2,16 @@
 프로그램명 : Sims 4 CC Downloader
 버전       : v0.1.0.exe
 파일명     : Sims4_CC_Downloader_v0.1.0.exe
-파일 크기  : 17.87 MB (18,733,913 bytes)
-생성 일시  : 2026-12-10 05:15:29 UTC
+파일 크기  : 17.87 MB (18,739,219 bytes)
+생성 일시  : 2026-12-10 10:31:26 UTC
 알고리즘   : SHA-256
 ============================================================
 
 [SHA-256 해시값 (소문자)]
-fdd400518c3c98852b64cc7f24f57034355602627b9ccf24243a300b0e51d97f
+c61d1f6efdc5dc72bcc26a23c059d60153d8249bc4d19f6f0b86420f2147cd4d
 
 [SHA-256 해시값 (대문자)]
-FDD400518C3C98852B64CC7F24F57034355602627B9CCF24243A300B0E51D97F
+C61D1F6EFDC5DC72BCC26A23C059D60153D8249BC4D19F6F0B86420F2147CD4D
 
 [Windows PowerShell 무결성 검증 명령어]
 Get-FileHash .\Sims4_CC_Downloader_v0.1.0.exe -Algorithm SHA256
