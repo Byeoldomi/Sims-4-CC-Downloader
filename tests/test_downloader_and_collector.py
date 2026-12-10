@@ -1071,7 +1071,9 @@ def test_download_mediafire_scrambled_url_and_folder_guard(
     <html><head><title>cozy_dress</title></head>
     <body>
       <a href="https://evil-ad.example.com/fake.package">Ad</a>
-      <a id="downloadButton" href="#" data-scrambled-url="{encoded_direct}">Download</a>
+      <a class="popsok" href="https://www.mediafire.com/upgrade">Upgrade</a>
+      <a id="downloadButton" href="https://www.mediafire.com/download_repair.php?key=xyz"
+         data-scrambled-url="{encoded_direct}">Download</a>
     </body></html>
     """.encode("utf-8")
     valid_package_bytes = MAGIC_NUMBER_DBPF + b"MEDIAFIRE_SCRAMBLED_PACKAGE"
@@ -1118,3 +1120,76 @@ def test_download_mediafire_scrambled_url_and_folder_guard(
     assert res["data"]["final_url"] == direct_url
     assert (mods_dir / "cozy_dress.package").exists()
     assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
+
+
+def test_direct_retry_reuses_same_http_session_and_cookies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1회 자동 재시도 시 새 세션을 열지 않고 1차 요청의 HTTP 세션(쿠키)을 그대로 유지한 뒤 1회만 닫는지 검증합니다."""
+    page_url = "https://www.mediafire.com/file/cookiekey123/cookie_hair.package/file"
+    direct_url = (
+        "https://download1999.mediafire.com/sec/cookiekey123/cookie_hair.package"
+    )
+    page_html = f"""
+    <!DOCTYPE html>
+    <html><body>
+      <a id="downloadButton" href="{direct_url}">Download</a>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"COOKIE_SESSION_PACKAGE"
+
+    created_sessions: list[_CookieTrackingSession] = []
+
+    class _CookieTrackingSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.cookies: dict[str, str] = {}
+            self.closed: bool = False
+            self.close_count: int = 0
+            created_sessions.append(self)
+
+        def get(self, url: str, **_: Any) -> _FakeStreamResponse:
+            assert not self.closed, "닫힌 세션으로 재시도 요청이 수행되었습니다."
+            if url == page_url:
+                self.cookies["ukey"] = "mf_session_cookie_ok"
+                return _FakeStreamResponse(
+                    page_html,
+                    headers={"Content-Type": "text/html; charset=UTF-8"},
+                )
+            if url == direct_url:
+                assert self.cookies.get("ukey") == "mf_session_cookie_ok"
+                return _FakeStreamResponse(
+                    valid_package_bytes,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+            raise requests.ConnectionError(f"Unexpected URL: {url}")
+
+        def close(self) -> None:
+            self.closed = True
+            self.close_count += 1
+
+    cfg, db, _, _, mods_dir = _make_test_env(tmp_path, routes={})
+    monkeypatch.setattr("src.core.downloader.requests.Session", _CookieTrackingSession)
+
+    real_lifecycle_engine = DownloadEngine(
+        db=db,
+        validator=SecurityValidator(db),
+        config=cfg,
+        session=None,
+        verify_dns=False,
+    )
+    creator_id = db.add_creator("CookieSimmer")
+    item_id = db.add_cc_item(
+        creator_id=creator_id,
+        name="Cookie Hair",
+        source_url="https://www.patreon.com/posts/123",
+        download_url=page_url,
+        category="hair",
+    )
+
+    result = real_lifecycle_engine.download_item(item_id)
+    assert result.status == "completed"
+    assert (mods_dir / "cookie_hair.package").exists()
+    assert len(created_sessions) == 1
+    assert created_sessions[0].close_count == 1

@@ -374,7 +374,7 @@ def _decode_mediafire_scrambled_url(encoded_value: str) -> str:
     try:
         decoded_bytes: bytes = base64.b64decode(padded.encode("ascii"), validate=False)
         return decoded_bytes.decode("utf-8", errors="ignore").strip()
-    except Exception:
+    except ValueError:
         return ""
 
 
@@ -385,6 +385,7 @@ class _MediaFireDownloadLinkParser(HTMLParser):
         super().__init__()
         self._base_url: str = base_url
         self.primary_url: str | None = None
+        self.hinted_fallback_url: str | None = None
         self.fallback_url: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -405,14 +406,16 @@ class _MediaFireDownloadLinkParser(HTMLParser):
             aria_label == "download file" or "popsok" in classes
         )
 
+        # 난독화 속성(data-scrambled-url)이 있을 때는 더미 href보다 먼저 평가
         candidates: list[str] = []
-        if href:
-            candidates.append(href)
         if scrambled:
             decoded_scrambled: str = _decode_mediafire_scrambled_url(scrambled)
             if decoded_scrambled:
                 candidates.append(decoded_scrambled)
+        if href:
+            candidates.append(href)
 
+        button_non_cdn_candidate: str | None = None
         for raw_candidate in candidates:
             normalized: str | None = _normalize_mediafire_direct_url(
                 raw_candidate, self._base_url
@@ -422,13 +425,23 @@ class _MediaFireDownloadLinkParser(HTMLParser):
             cand_host: str = (
                 (urlparse(normalized).hostname or "").strip().lower().rstrip(".")
             )
+            is_direct_cdn: bool = bool(MEDIAFIRE_DIRECT_HOST_PATTERN.match(cand_host))
             if is_download_button:
-                self.primary_url = normalized
-                return
-            if self.fallback_url is None and (
-                is_download_hint or bool(MEDIAFIRE_DIRECT_HOST_PATTERN.match(cand_host))
-            ):
-                self.fallback_url = normalized
+                if is_direct_cdn:
+                    self.primary_url = normalized
+                    return
+                if button_non_cdn_candidate is None:
+                    button_non_cdn_candidate = normalized
+                continue
+
+            if is_direct_cdn:
+                if is_download_hint and self.hinted_fallback_url is None:
+                    self.hinted_fallback_url = normalized
+                elif self.fallback_url is None:
+                    self.fallback_url = normalized
+
+        if is_download_button and button_non_cdn_candidate is not None:
+            self.primary_url = button_non_cdn_candidate
 
 
 def _extract_mediafire_direct_download_url(file_path: Path, final_url: str) -> str | None:
@@ -445,7 +458,7 @@ def _extract_mediafire_direct_download_url(file_path: Path, final_url: str) -> s
 
     parser = _MediaFireDownloadLinkParser(base_url=final_url)
     parser.feed(raw.decode("utf-8", errors="replace"))
-    return parser.primary_url or parser.fallback_url
+    return parser.primary_url or parser.hinted_fallback_url or parser.fallback_url
 
 
 class DownloadResponseError(Exception):
@@ -810,8 +823,17 @@ class DownloadEngine:
         ensure_data_directories(self.config)
 
     @contextmanager
-    def _acquire_http_session(self) -> Iterator[requests.Session]:
-        """다중 스레드 동시 다운로드 시 충돌하지 않도록 독립 HTTP 세션을 제공합니다."""
+    def _acquire_http_session(
+        self,
+        reuse_session: requests.Session | None = None,
+    ) -> Iterator[requests.Session]:
+        """다중 스레드 동시 다운로드 시 충돌하지 않도록 독립 HTTP 세션을 제공합니다.
+
+        1회 자동 재시도 시 기존 세션을 전달받으면 쿠키를 유지한 채 그대로 재사용합니다.
+        """
+        if reuse_session is not None:
+            yield reuse_session
+            return
         if self._injected_session is not None:
             yield self._injected_session
             return
@@ -984,19 +1006,22 @@ class DownloadEngine:
         job_dir: Path,
         *,
         _allow_direct_retry: bool = True,
+        _reuse_session: requests.Session | None = None,
     ) -> tuple[Path, str]:
         """리다이렉트 전 구간·DNS IP를 검증하며 격리 폴더로 스트리밍 다운로드합니다.
 
         응답 헤더나 URL에 확장자가 없는 경우, 다운로드된 격리 파일의 매직 넘버(DBPF/PK)를
         확인하여 .package 또는 .zip 확장자를 안전하게 보정합니다.
         구글 드라이브 파일 보기 링크(/file/d/<id>/view 등)는 직접 다운로드 주소(/uc?export=download)로
-        자동 변환하며, SimFileShare 안내 페이지(?dl) 또는 구글 드라이브 대용량 바이러스 검사
-        확인 HTML 페이지가 반환된 경우에는 보안 검증을 거쳐 1회 자동 재시도합니다.
+        자동 변환하며, SimFileShare 안내 페이지(?dl), 구글 드라이브 대용량 바이러스 검사 확인 페이지,
+        또는 MediaFire 파일 안내 HTML 페이지가 반환된 경우에는 동일 HTTP 세션(쿠키)을 유지한 채
+        보안 검증을 거쳐 1회 자동 재시도합니다.
 
         Args:
             url: 최초 다운로드 URL.
             job_dir: 임시 격리 작업 디렉터리 경로.
-            _allow_direct_retry: SimFileShare ?dl 또는 구글 드라이브 확인 링크 1회 재시도 허용 여부.
+            _allow_direct_retry: SimFileShare·구글 드라이브·MediaFire 직접 링크 1회 재시도 허용 여부.
+            _reuse_session: 1회 자동 재시도 시 쿠키를 이어받기 위해 재사용할 기존 HTTP 세션.
 
         Returns:
             (격리 폴더에 저장된 파일 경로, 최종 목적지 URL) 튜플.
@@ -1035,7 +1060,7 @@ class DownloadEngine:
         max_download_bytes: int = self.db.get_max_zip_size_mb() * BYTES_PER_MEGABYTE
         retry_direct_url: str | None = None
 
-        with self._acquire_http_session() as session:
+        with self._acquire_http_session(_reuse_session) as session:
             response: requests.Response | None = None
             for _ in range(MAX_REDIRECT_HOPS + 1):
                 response = session.get(
@@ -1201,12 +1226,13 @@ class DownloadEngine:
             finally:
                 response.close()
 
-        if retry_direct_url is not None:
-            return self._download_with_redirect_validation(
-                url=retry_direct_url,
-                job_dir=job_dir,
-                _allow_direct_retry=False,
-            )
+            if retry_direct_url is not None:
+                return self._download_with_redirect_validation(
+                    url=retry_direct_url,
+                    job_dir=job_dir,
+                    _allow_direct_retry=False,
+                    _reuse_session=session,
+                )
 
         raise DownloadResponseError(
             "다운로드 응답을 처리하지 못했습니다.",
