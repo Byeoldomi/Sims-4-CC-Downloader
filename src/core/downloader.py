@@ -211,13 +211,13 @@ class _GoogleDriveConfirmFormParser(HTMLParser):
             )
             if is_drive_download_form and action:
                 self._in_target_form = True
-                self.form_action = html.unescape(action)
+                self.form_action = action
         elif lower_tag == "input" and self._in_target_form:
             input_type: str = attr_map.get("type", "").lower()
             name: str = attr_map.get("name", "")
             value: str = attr_map.get("value", "")
             if input_type == "hidden" and name:
-                self.hidden_inputs.append((name, html.unescape(value)))
+                self.hidden_inputs.append((name, value))
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "form" and self._in_target_form:
@@ -918,6 +918,13 @@ class DownloadEngine:
                         raise DownloadResponseError(
                             GOOGLE_DRIVE_FOLDER_URL_GUIDE,
                             final_url=current_url,
+                        )
+                    redirected_gdrive_direct: str | None = (
+                        _build_google_drive_direct_download_url(current_url)
+                    )
+                    if redirected_gdrive_direct is not None:
+                        current_url = self.validator.validate_url(
+                            redirected_gdrive_direct, verify_dns=self.verify_dns
                         )
                     visited_urls.append(current_url)
                     continue

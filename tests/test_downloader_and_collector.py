@@ -914,3 +914,77 @@ def test_google_drive_folder_and_private_login_redirect_handled_cleanly(
     assert res_priv["data"]["stage"] == "response"
     assert "비공개" in res_priv["message"]
     assert db.get_cc_item_by_id(priv_id)["status"] == "failed"  # type: ignore[index]
+
+
+def test_redirect_to_google_drive_view_and_no_double_unescape(
+    tmp_path: Path,
+) -> None:
+    """허용 도메인에서 구글 드라이브 /view 링크로 리다이렉트될 때도 자동 변환되며, 확인 폼 속성값이 이중 언이스케이프되지 않는지 검증합니다."""
+    file_id = "1RedirectedGDriveFileId123"
+    blog_redirect_url = "https://blog.naver.com/simmer_kr/download-hair"
+    gdrive_view_url = f"https://drive.google.com/file/d/{file_id}/view?usp=sharing"
+    gdrive_uc_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    confirm_page_url = (
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download"
+    )
+    # HTML 원본에 &amp;copy가 들어 있으면 HTMLParser가 '&copy'로 1회만 디코딩해야 함
+    confirmed_download_url = (
+        f"https://drive.usercontent.google.com/download"
+        f"?id={file_id}&export=download&confirm=t&at=tok%26copy"
+    )
+    confirm_html = f"""
+    <!DOCTYPE html>
+    <html><body>
+      <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+        <input type="hidden" name="id" value="{file_id}">
+        <input type="hidden" name="export" value="download">
+        <input type="hidden" name="confirm" value="t">
+        <input type="hidden" name="at" value="tok&amp;copy">
+      </form>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"REDIRECTED_GDRIVE_PACKAGE"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            blog_redirect_url: _FakeStreamResponse(
+                b"",
+                status_code=302,
+                headers={"Location": gdrive_view_url},
+            ),
+            gdrive_uc_url: _FakeStreamResponse(
+                b"",
+                status_code=303,
+                headers={"Location": confirm_page_url},
+            ),
+            confirm_page_url: _FakeStreamResponse(
+                confirm_html,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            confirmed_download_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="RedirectedHair.package"',
+                },
+            ),
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Redirected Hair",
+        creator_name="simmer_kr",
+        source_url="https://blog.naver.com/simmer_kr/12345",
+        download_url=blog_redirect_url,
+        category="hair",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == confirmed_download_url
+    assert (mods_dir / "RedirectedHair.package").exists()
+    assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
