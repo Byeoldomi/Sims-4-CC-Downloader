@@ -988,3 +988,208 @@ def test_redirect_to_google_drive_view_and_no_double_unescape(
     assert res["data"]["final_url"] == confirmed_download_url
     assert (mods_dir / "RedirectedHair.package").exists()
     assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
+
+
+def test_download_mediafire_file_page_extracts_direct_button_link(
+    tmp_path: Path,
+) -> None:
+    """MediaFire 파일 안내 HTML에서 downloadButton의 실제 다운로드 링크를 추출해 정상 다운로드하는지 검증합니다."""
+    page_url = (
+        "https://www.mediafire.com/file/35c9y9maorclj4g/"
+        "%255Bsimplesimmer%255D_toddler_hair_-_ballerina.package/file"
+    )
+    direct_url = (
+        "https://download2263.mediafire.com/abcdef123456/35c9y9maorclj4g/"
+        "%5Bsimplesimmer%5D_toddler_hair_-_ballerina.package"
+    )
+    page_html = f"""
+    <!DOCTYPE html>
+    <html><head><title>[simplesimmer] toddler hair - ballerina</title></head>
+    <body>
+      <a class="input popsok" aria-label="Download file"
+         href="{direct_url}" id="downloadButton">
+        Download (2.4MB)
+      </a>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"MEDIAFIRE_SIMS4_HAIR_PACKAGE"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            page_url: _FakeStreamResponse(
+                page_html,
+                headers={"Content-Type": "text/html; charset=UTF-8"},
+            ),
+            direct_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": (
+                        'attachment; filename="[simplesimmer] toddler hair - ballerina.package"'
+                    ),
+                },
+            ),
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Toddler Hair - Ballerina",
+        creator_name="simplesimmer",
+        source_url="https://blogsimplesimmer.tumblr.com/post/12345",
+        download_url=page_url,
+        category="hair",
+        sub_folder="CAS/simplesimmer",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == direct_url
+    assert (
+        mods_dir
+        / "CAS"
+        / "simplesimmer"
+        / "[simplesimmer] toddler hair - ballerina.package"
+    ).exists()
+    assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
+
+
+def test_download_mediafire_scrambled_url_and_folder_guard(
+    tmp_path: Path,
+) -> None:
+    """MediaFire의 Base64 인코딩(data-scrambled-url) 복원 다운로드와 폴더 링크 차단을 검증합니다."""
+    import base64
+
+    page_url = "https://www.mediafire.com/file/xyz987654321/cozy_dress.package/file"
+    direct_url = "https://download1500.mediafire.com/tok999/xyz987654321/cozy_dress.package"
+    encoded_direct = base64.b64encode(direct_url.encode("utf-8")).decode("ascii")
+    scrambled_html = f"""
+    <!DOCTYPE html>
+    <html><head><title>cozy_dress</title></head>
+    <body>
+      <a href="https://evil-ad.example.com/fake.package">Ad</a>
+      <a class="popsok" href="https://www.mediafire.com/upgrade">Upgrade</a>
+      <a id="downloadButton" href="https://www.mediafire.com/download_repair.php?key=xyz"
+         data-scrambled-url="{encoded_direct}">Download</a>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"MEDIAFIRE_SCRAMBLED_PACKAGE"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            page_url: _FakeStreamResponse(
+                scrambled_html,
+                headers={"Content-Type": "text/html; charset=UTF-8"},
+            ),
+            direct_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+            ),
+        },
+    )
+
+    # 1. MediaFire 폴더 링크는 등록 차단
+    reg_folder = bridge.register_cc_item(
+        name="MediaFire Folder",
+        creator_name="simplesimmer",
+        source_url="https://blogsimplesimmer.tumblr.com/post/folder",
+        download_url="https://www.mediafire.com/folder/abc123def/Sims4CC",
+        category="hair",
+    )
+    assert reg_folder["ok"] is False
+    assert "폴더" in reg_folder["message"]
+
+    # 2. data-scrambled-url 복원 후 정상 다운로드
+    reg = bridge.register_cc_item(
+        name="Cozy Dress",
+        creator_name="simplesimmer",
+        source_url="https://blogsimplesimmer.tumblr.com/post/67890",
+        download_url=page_url,
+        category="clothes",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == direct_url
+    assert (mods_dir / "cozy_dress.package").exists()
+    assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
+
+
+def test_direct_retry_reuses_same_http_session_and_cookies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1회 자동 재시도 시 새 세션을 열지 않고 1차 요청의 HTTP 세션(쿠키)을 그대로 유지한 뒤 1회만 닫는지 검증합니다."""
+    page_url = "https://www.mediafire.com/file/cookiekey123/cookie_hair.package/file"
+    direct_url = (
+        "https://download1999.mediafire.com/sec/cookiekey123/cookie_hair.package"
+    )
+    page_html = f"""
+    <!DOCTYPE html>
+    <html><body>
+      <a id="downloadButton" href="{direct_url}">Download</a>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"COOKIE_SESSION_PACKAGE"
+
+    created_sessions: list[_CookieTrackingSession] = []
+
+    class _CookieTrackingSession:
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+            self.cookies: dict[str, str] = {}
+            self.closed: bool = False
+            self.close_count: int = 0
+            created_sessions.append(self)
+
+        def get(self, url: str, **_: Any) -> _FakeStreamResponse:
+            assert not self.closed, "닫힌 세션으로 재시도 요청이 수행되었습니다."
+            if url == page_url:
+                self.cookies["ukey"] = "mf_session_cookie_ok"
+                return _FakeStreamResponse(
+                    page_html,
+                    headers={"Content-Type": "text/html; charset=UTF-8"},
+                )
+            if url == direct_url:
+                assert self.cookies.get("ukey") == "mf_session_cookie_ok"
+                return _FakeStreamResponse(
+                    valid_package_bytes,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+            raise requests.ConnectionError(f"Unexpected URL: {url}")
+
+        def close(self) -> None:
+            self.closed = True
+            self.close_count += 1
+
+    cfg, db, _, _, mods_dir = _make_test_env(tmp_path, routes={})
+    monkeypatch.setattr("src.core.downloader.requests.Session", _CookieTrackingSession)
+
+    real_lifecycle_engine = DownloadEngine(
+        db=db,
+        validator=SecurityValidator(db),
+        config=cfg,
+        session=None,
+        verify_dns=False,
+    )
+    creator_id = db.add_creator("CookieSimmer")
+    item_id = db.add_cc_item(
+        creator_id=creator_id,
+        name="Cookie Hair",
+        source_url="https://www.patreon.com/posts/123",
+        download_url=page_url,
+        category="hair",
+    )
+
+    result = real_lifecycle_engine.download_item(item_id)
+    assert result.status == "completed"
+    assert (mods_dir / "cookie_hair.package").exists()
+    assert len(created_sessions) == 1
+    assert created_sessions[0].close_count == 1

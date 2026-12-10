@@ -48,6 +48,7 @@ DEFAULT_ALLOWED_DOMAINS: tuple[tuple[str, str], ...] = (
     ("drive.usercontent.google.com", "구글 드라이브 파일 전송(CDN) 도메인"),
     ("dropbox.com", "드롭박스 공식 배포 도메인"),
     ("dl.dropboxusercontent.com", "드롭박스 파일 전송(CDN) 도메인"),
+    ("mediafire.com", "MediaFire 공식 배포 도메인"),
 )
 
 # 기본 업적 시드 목록 (code, title, description)
