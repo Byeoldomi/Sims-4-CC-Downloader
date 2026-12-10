@@ -712,3 +712,279 @@ def test_patreon_post_url_rejected_on_register_and_guided_on_download(
     assert res_direct["ok"] is True
     assert res_direct["data"]["status"] == "completed"
     assert (mods_dir / "dogsill_millie_hair.package").exists()
+
+
+def test_download_google_drive_view_and_open_urls_auto_convert_and_redirect(
+    tmp_path: Path,
+) -> None:
+    """구글 드라이브 파일 보기(/file/d/<id>/view) 및 /open?id= 링크가 직접 다운로드 주소로 자동 변환되어 정상 배치되는지 검증합니다."""
+    file_id = "12uRg6qBeoXN9CQBZsEOpMqGYgEWvkv3_"
+    view_url = f"https://drive.google.com/file/d/{file_id}/view"
+    open_url_with_rk = (
+        f"https://drive.google.com/open?id={file_id}&resourcekey=0-testkey123"
+    )
+    uc_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    uc_url_with_rk = (
+        f"https://drive.google.com/uc?export=download&id={file_id}&resourcekey=0-testkey123"
+    )
+    cdn_url = (
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download&authuser=0"
+    )
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"AUTUMN_HAIR_PACKAGE_DATA"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            uc_url: _FakeStreamResponse(
+                b"",
+                status_code=303,
+                headers={"Location": cdn_url},
+            ),
+            uc_url_with_rk: _FakeStreamResponse(
+                b"",
+                status_code=303,
+                headers={"Location": cdn_url},
+            ),
+            cdn_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": (
+                        'attachment;filename="[greenllamas] Autumn Hair.package";'
+                        "filename*=UTF-8''%5Bgreenllamas%5D%20Autumn%20Hair.package"
+                    ),
+                },
+            ),
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Autumn Hair",
+        creator_name="greenllamas",
+        source_url="https://www.patreon.com/posts/autumn-hair-12345",
+        download_url=view_url,
+        category="hair",
+        sub_folder="CAS/greenllamas",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == cdn_url
+    assert (
+        mods_dir / "CAS" / "greenllamas" / "[greenllamas] Autumn Hair.package"
+    ).exists()
+    assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
+
+    # resourcekey가 포함된 /open?id=... 링크도 정상 변환 및 다운로드되는지 확인
+    reg_open = bridge.register_cc_item(
+        name="Autumn Hair ResourceKey",
+        creator_name="greenllamas",
+        source_url="https://www.patreon.com/posts/autumn-hair-12345",
+        download_url=open_url_with_rk,
+        category="hair",
+        sub_folder="CAS/greenllamas_rk",
+    )
+    assert reg_open["ok"] is True
+    res_open = bridge.download_cc_item(reg_open["data"]["item"]["id"])
+    assert res_open["ok"] is True
+    assert res_open["data"]["status"] == "completed"
+    assert (
+        mods_dir / "CAS" / "greenllamas_rk" / "[greenllamas] Autumn Hair.package"
+    ).exists()
+
+
+def test_download_google_drive_virus_scan_confirm_html_auto_retries(
+    tmp_path: Path,
+) -> None:
+    """구글 드라이브 대용량 파일의 바이러스 검사 확인 HTML 폼을 파싱해 1회 자동 재시도로 정상 다운로드하는지 검증합니다."""
+    file_id = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+    view_url = f"https://drive.google.com/file/d/{file_id}/view?usp=sharing"
+    uc_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    confirm_page_url = (
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download"
+    )
+    confirmed_download_url = (
+        f"https://drive.usercontent.google.com/download"
+        f"?id={file_id}&export=download&confirm=t&uuid=abc-123"
+    )
+    confirm_html = f"""
+    <!DOCTYPE html>
+    <html><head><title>Google Drive - Virus scan warning</title></head>
+    <body>
+      <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+        <input type="submit" id="uc-download-link" value="Download anyway">
+        <input type="hidden" name="id" value="{file_id}">
+        <input type="hidden" name="export" value="download">
+        <input type="hidden" name="confirm" value="t">
+        <input type="hidden" name="uuid" value="abc-123">
+      </form>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"LARGE_GDRIVE_CC_PACKAGE"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            uc_url: _FakeStreamResponse(
+                b"",
+                status_code=303,
+                headers={"Location": confirm_page_url},
+            ),
+            confirm_page_url: _FakeStreamResponse(
+                confirm_html,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            confirmed_download_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="LargeHairPack.package"',
+                },
+            ),
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Large Hair Pack",
+        creator_name="greenllamas",
+        source_url="https://www.patreon.com/posts/large-pack",
+        download_url=view_url,
+        category="hair",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == confirmed_download_url
+    assert (mods_dir / "LargeHairPack.package").exists()
+    assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
+
+
+def test_google_drive_folder_and_private_login_redirect_handled_cleanly(
+    tmp_path: Path,
+) -> None:
+    """구글 드라이브 폴더 링크는 등록 차단·안내하고, 비공개 파일(로그인 리다이렉트)은 보안차단이 아닌 실패로 안내하는지 검증합니다."""
+    folder_url = "https://drive.google.com/drive/folders/1FolderIdAbCdEfGhIjK?usp=sharing"
+    private_file_id = "1PrivateFileIdAbCdEfGhIjK"
+    private_view_url = f"https://drive.google.com/file/d/{private_file_id}/view"
+    private_uc_url = f"https://drive.google.com/uc?export=download&id={private_file_id}"
+    login_url = "https://accounts.google.com/ServiceLogin?service=wise"
+
+    _, db, _, bridge, _ = _make_test_env(
+        tmp_path,
+        routes={
+            private_uc_url: _FakeStreamResponse(
+                b"",
+                status_code=302,
+                headers={"Location": login_url},
+            ),
+        },
+    )
+
+    # 1. 폴더 링크는 등록 시 거부
+    reg_folder = bridge.register_cc_item(
+        name="CC Folder",
+        creator_name="greenllamas",
+        source_url="https://www.patreon.com/posts/folder",
+        download_url=folder_url,
+        category="hair",
+    )
+    assert reg_folder["ok"] is False
+    assert "폴더" in reg_folder["message"]
+
+    # 2. 비공개 파일(accounts.google.com 리다이렉트)은 blocked가 아닌 failed + 공개 공유 안내 반환
+    reg_priv = bridge.register_cc_item(
+        name="Private Hair",
+        creator_name="greenllamas",
+        source_url="https://www.patreon.com/posts/private",
+        download_url=private_view_url,
+        category="hair",
+    )
+    assert reg_priv["ok"] is True
+    priv_id: int = reg_priv["data"]["item"]["id"]
+
+    res_priv = bridge.download_cc_item(priv_id)
+    assert res_priv["ok"] is False
+    assert res_priv["data"]["status"] == "failed"
+    assert res_priv["data"]["stage"] == "response"
+    assert "비공개" in res_priv["message"]
+    assert db.get_cc_item_by_id(priv_id)["status"] == "failed"  # type: ignore[index]
+
+
+def test_redirect_to_google_drive_view_and_no_double_unescape(
+    tmp_path: Path,
+) -> None:
+    """허용 도메인에서 구글 드라이브 /view 링크로 리다이렉트될 때도 자동 변환되며, 확인 폼 속성값이 이중 언이스케이프되지 않는지 검증합니다."""
+    file_id = "1RedirectedGDriveFileId123"
+    blog_redirect_url = "https://blog.naver.com/simmer_kr/download-hair"
+    gdrive_view_url = f"https://drive.google.com/file/d/{file_id}/view?usp=sharing"
+    gdrive_uc_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    confirm_page_url = (
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download"
+    )
+    # HTML 원본에 &amp;copy가 들어 있으면 HTMLParser가 '&copy'로 1회만 디코딩해야 함
+    confirmed_download_url = (
+        f"https://drive.usercontent.google.com/download"
+        f"?id={file_id}&export=download&confirm=t&at=tok%26copy"
+    )
+    confirm_html = f"""
+    <!DOCTYPE html>
+    <html><body>
+      <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+        <input type="hidden" name="id" value="{file_id}">
+        <input type="hidden" name="export" value="download">
+        <input type="hidden" name="confirm" value="t">
+        <input type="hidden" name="at" value="tok&amp;copy">
+      </form>
+    </body></html>
+    """.encode("utf-8")
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"REDIRECTED_GDRIVE_PACKAGE"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            blog_redirect_url: _FakeStreamResponse(
+                b"",
+                status_code=302,
+                headers={"Location": gdrive_view_url},
+            ),
+            gdrive_uc_url: _FakeStreamResponse(
+                b"",
+                status_code=303,
+                headers={"Location": confirm_page_url},
+            ),
+            confirm_page_url: _FakeStreamResponse(
+                confirm_html,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            confirmed_download_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="RedirectedHair.package"',
+                },
+            ),
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Redirected Hair",
+        creator_name="simmer_kr",
+        source_url="https://blog.naver.com/simmer_kr/12345",
+        download_url=blog_redirect_url,
+        category="hair",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == confirmed_download_url
+    assert (mods_dir / "RedirectedHair.package").exists()
+    assert db.get_cc_item_by_id(item_id)["status"] == "completed"  # type: ignore[index]
