@@ -489,3 +489,66 @@ def test_download_explicit_package_url_with_html_vs_forged_binary(
     assert res_forged["data"]["status"] == "blocked"
     assert res_forged["data"]["stage"] == "file_integrity"
     assert db.get_cc_item_by_id(forged_item_id)["status"] == "blocked"  # type: ignore[index]
+
+
+def test_download_blocked_hta_and_truncated_script_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """HTML로 시작하는 차단 대상 확장자(.hta)는 blocked로 차단하고, 4KB 절단 시 미종료 style/script가 preview에서 제거되는지 검증합니다."""
+    hta_url = "https://edge.forgecdn.net/files/1/2/malicious.hta"
+    truncated_html_url = "https://simfileshare.net/download/777777/"
+    huge_unclosed_style = (
+        b"<!DOCTYPE html><html><head><title>Gateway Timeout</title>"
+        b"<style>body { color: red; } " + (b"/*css_padding*/" * 400) + b"</style>"
+        b"<body>Actual message after 4KB</body></html>"
+    )
+
+    cfg, db, _, bridge, _ = _make_test_env(
+        tmp_path,
+        routes={
+            hta_url: _FakeStreamResponse(
+                b"<html><head><script>new ActiveXObject('WScript.Shell')</script></head></html>",
+                headers={"Content-Type": "application/hta"},
+            ),
+            truncated_html_url: _FakeStreamResponse(
+                huge_unclosed_style,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+        },
+    )
+
+    reg_hta = bridge.register_cc_item(
+        name="Suspicious HTA",
+        creator_name="BadActor",
+        source_url="https://www.curseforge.com/sims4/mods/suspicious",
+        download_url=hta_url,
+        category="etc",
+    )
+    assert reg_hta["ok"] is True
+    hta_id: int = reg_hta["data"]["item"]["id"]
+
+    res_hta = bridge.download_cc_item(hta_id)
+    assert res_hta["ok"] is False
+    assert res_hta["data"]["status"] == "blocked"
+    assert res_hta["data"]["stage"] == "file_integrity"
+    assert db.get_cc_item_by_id(hta_id)["status"] == "blocked"  # type: ignore[index]
+
+    reg_trunc = bridge.register_cc_item(
+        name="Truncated Style HTML",
+        creator_name="CreatorC",
+        source_url="https://www.patreon.com/posts/777777",
+        download_url=truncated_html_url,
+        category="hair",
+    )
+    assert reg_trunc["ok"] is True
+    trunc_id: int = reg_trunc["data"]["item"]["id"]
+
+    res_trunc = bridge.download_cc_item(trunc_id)
+    assert res_trunc["ok"] is False
+    assert res_trunc["data"]["status"] == "failed"
+    assert res_trunc["data"]["stage"] == "response"
+
+    log_files = list(cfg.logs_dir.glob("download_*.jsonl"))
+    log_record = json.loads(log_files[0].read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert log_record["response_title"] == "Gateway Timeout"
+    assert "css_padding" not in log_record["response_preview"]

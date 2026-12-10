@@ -28,6 +28,7 @@ import uuid
 import requests
 
 from src.core.security import (
+    ALLOWED_DOWNLOAD_EXTENSIONS,
     FileIntegrityResult,
     SecurityValidationError,
     SecurityValidator,
@@ -139,14 +140,20 @@ def _extract_html_diagnostics(file_path: Path) -> tuple[str, str]:
     if title_match:
         response_title = re.sub(r"\s+", " ", html.unescape(title_match.group(1))).strip()[:120]
 
-    # script/style 블록과 HTML 태그를 제거해 사람이 읽을 수 있는 앞부분 텍스트만 추출
+    # script/style 블록(4KB 절단으로 닫는 태그가 잘린 경우 포함)과 HTML 태그를 제거해 앞부분 텍스트만 추출
     without_scripts: str = re.sub(
-        r"<(script|style)[^>]*>.*?</\1>",
+        r"<(script|style)\b[^>]*>.*?</\1>",
         " ",
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    plain: str = re.sub(r"<[^>]+>", " ", without_scripts)
+    without_scripts = re.sub(
+        r"<(script|style)\b[^>]*>.*\Z",
+        " ",
+        without_scripts,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    plain: str = re.sub(r"<[^>]+>|<[^>]*\Z", " ", without_scripts)
     response_preview: str = re.sub(r"\s+", " ", html.unescape(plain)).strip()[:200]
     return response_title, response_preview
 
@@ -706,7 +713,12 @@ class DownloadEngine:
                             )
                         file_obj.write(chunk)
 
-                if downloaded_bytes == 0:
+                has_allowed_or_missing_ext: bool = (
+                    not has_explicit_ext
+                    or staged_file.suffix.lower() in ALLOWED_DOWNLOAD_EXTENSIONS
+                )
+
+                if downloaded_bytes == 0 and has_allowed_or_missing_ext:
                     if staged_file.exists():
                         staged_file.unlink()
                     raise DownloadResponseError(
@@ -723,10 +735,14 @@ class DownloadEngine:
                     staged_file.rename(corrected_file)
                     staged_file = corrected_file
 
-                # 실제 본문이 유효한 .package/.zip이 아니면서 HTML 웹페이지인 경우 실패 사유로 안내
-                if detected_ext is None and (
-                    _looks_like_html_document(staged_file)
-                    or (not has_explicit_ext and _is_html_content_type(content_type))
+                # 허용 확장자(또는 확장자 미지정) 요청에서 실제 본문이 HTML 웹페이지인 경우에만 실패 사유로 안내
+                if (
+                    detected_ext is None
+                    and has_allowed_or_missing_ext
+                    and (
+                        _looks_like_html_document(staged_file)
+                        or (not has_explicit_ext and _is_html_content_type(content_type))
+                    )
                 ):
                     response_title, response_preview = _extract_html_diagnostics(
                         staged_file
