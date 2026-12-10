@@ -85,6 +85,23 @@ HTML_SNIFF_PREFIXES: tuple[bytes, ...] = (
     b"<script",
 )
 SIMFILESHARE_DOWNLOAD_PATH_PATTERN: re.Pattern[str] = re.compile(r"^/download/\d+/?$")
+PATREON_POST_PATH_PATTERN: re.Pattern[str] = re.compile(
+    r"^/(?:(?:c|cw)/[^/]+/|[^/]+/)?posts(?:/|$)", flags=re.IGNORECASE
+)
+PATREON_POST_DOWNLOAD_URL_GUIDE: str = (
+    "Patreon 게시글 주소는 직접 다운로드 링크가 아닙니다. "
+    "게시글 안의 첨부파일에서 마우스 오른쪽 클릭 후 '링크 주소 복사'로 얻은 "
+    "직접 링크(예: patreon.com/file?h=...)를 다운로드 URL에 입력해 주세요."
+)
+
+
+def is_patreon_post_url(url: str) -> bool:
+    """주어진 URL이 실제 첨부파일 링크가 아닌 Patreon 게시글(웹페이지) 주소인지 판별합니다."""
+    parsed = urlparse((url or "").strip())
+    hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
+    if hostname != "patreon.com" and not hostname.endswith(".patreon.com"):
+        return False
+    return bool(PATREON_POST_PATH_PATTERN.match(parsed.path))
 
 
 def _build_simfileshare_direct_download_url(final_url: str) -> str | None:
@@ -668,6 +685,11 @@ class DownloadEngine:
         current_url: str = self.validator.validate_url(
             url, verify_dns=self.verify_dns
         )
+        if is_patreon_post_url(current_url):
+            raise DownloadResponseError(
+                PATREON_POST_DOWNLOAD_URL_GUIDE,
+                final_url=current_url,
+            )
         visited_urls: list[str] = [current_url]
         max_download_bytes: int = self.db.get_max_zip_size_mb() * BYTES_PER_MEGABYTE
         retry_direct_url: str | None = None
@@ -699,6 +721,11 @@ class DownloadEngine:
                     current_url = self.validator.validate_url(
                         next_url, verify_dns=self.verify_dns
                     )
+                    if is_patreon_post_url(current_url):
+                        raise DownloadResponseError(
+                            PATREON_POST_DOWNLOAD_URL_GUIDE,
+                            final_url=current_url,
+                        )
                     visited_urls.append(current_url)
                     continue
 

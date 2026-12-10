@@ -614,3 +614,101 @@ def test_download_simfileshare_html_landing_auto_retries_with_dl(
     saved_item = db.get_cc_item_by_id(item_id)
     assert saved_item is not None
     assert saved_item["status"] == "completed"
+
+
+def test_patreon_post_url_rejected_on_register_and_guided_on_download(
+    tmp_path: Path,
+) -> None:
+    """Patreon 게시글 주소(신규 /c/ 경로 및 마침표 슬러그 포함)는 등록·수정 시 거부되고, 기존 등록 항목 다운로드 시에도 네트워크 요청 전 안내를 반환하는지 검증합니다."""
+    post_url = "https://www.patreon.com/dogsill/posts/millie-hair-27834483"
+    short_post_url = "https://www.patreon.com/posts/millie-hair-27834483"
+    creator_c_post_url = "https://www.patreon.com/c/dogsill/posts/millie-hair-27834483"
+    creator_cw_list_url = "https://www.patreon.com/cw/dogsill/posts"
+    dotted_slug_post_url = "https://www.patreon.com/posts/millie-hair-v1.2-27834483"
+    direct_file_url = "https://www.patreon.com/file?h=27834483&i=999999"
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"REAL_PATREON_PACKAGE_CONTENT"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            # post_url 및 dotted_slug_post_url이 HTTP 403을 반환하더라도 선제 판별로 안내 메시지가 나와야 함
+            post_url: _FakeStreamResponse(
+                b"Forbidden",
+                status_code=403,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            dotted_slug_post_url: _FakeStreamResponse(
+                b"<!DOCTYPE html><html><body>Post</body></html>",
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            direct_file_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="dogsill_millie_hair.package"',
+                },
+            ),
+        },
+    )
+
+    # 1. 등록 단계에서 다양한 Patreon 게시글·목록 주소 입력 시 안내 메시지와 함께 거부
+    for candidate_post_url in (
+        post_url,
+        short_post_url,
+        creator_c_post_url,
+        creator_cw_list_url,
+        dotted_slug_post_url,
+    ):
+        reg_res = bridge.register_cc_item(
+            name="Millie Hair",
+            creator_name="dogsill",
+            source_url=post_url,
+            download_url=candidate_post_url,
+            category="hair",
+        )
+        assert reg_res["ok"] is False
+        assert "patreon.com/file?h=" in reg_res["message"]
+
+    # 2. 이미 DB에 게시글 주소(403 응답 또는 마침표 포함 슬러그)가 저장된 항목도 blocked 오분류 없이 failed + 안내 반환
+    creator_id = db.get_or_create_creator("dogsill")
+    for legacy_url in (post_url, dotted_slug_post_url):
+        legacy_item_id = db.add_cc_item(
+            creator_id=creator_id,
+            name="Millie Hair Legacy",
+            source_url=post_url,
+            download_url=legacy_url,
+            category="hair",
+        )
+        res_legacy = bridge.download_cc_item(legacy_item_id)
+        assert res_legacy["ok"] is False
+        assert res_legacy["data"]["status"] == "failed"
+        assert res_legacy["data"]["stage"] == "response"
+        assert "patreon.com/file?h=" in res_legacy["message"]
+        assert db.get_cc_item_by_id(legacy_item_id)["status"] == "failed"  # type: ignore[index]
+
+    # 3. Patreon 직접 첨부파일 링크(/file?h=...)는 정상 등록 및 다운로드 완료, 수정 시 게시글 주소로 변경은 거부
+    reg_direct = bridge.register_cc_item(
+        name="Millie Hair Direct",
+        creator_name="dogsill",
+        source_url=post_url,
+        download_url=direct_file_url,
+        category="hair",
+    )
+    assert reg_direct["ok"] is True
+    direct_item_id: int = reg_direct["data"]["item"]["id"]
+
+    upd_invalid = bridge.update_cc_item(
+        item_id=direct_item_id,
+        name="Millie Hair Direct",
+        creator_name="dogsill",
+        source_url=post_url,
+        download_url=creator_c_post_url,
+        category="hair",
+    )
+    assert upd_invalid["ok"] is False
+    assert "patreon.com/file?h=" in upd_invalid["message"]
+
+    res_direct = bridge.download_cc_item(direct_item_id)
+    assert res_direct["ok"] is True
+    assert res_direct["data"]["status"] == "completed"
+    assert (mods_dir / "dogsill_millie_hair.package").exists()

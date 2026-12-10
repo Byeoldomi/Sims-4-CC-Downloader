@@ -14,7 +14,12 @@ from urllib.parse import urlparse
 import webbrowser
 
 from src.core.collector import ExtractedMetadata, MetadataCollector
-from src.core.downloader import DownloadEngine, DownloadResult
+from src.core.downloader import (
+    DownloadEngine,
+    DownloadResult,
+    PATREON_POST_DOWNLOAD_URL_GUIDE,
+    is_patreon_post_url,
+)
 from src.core.security import (
     SecurityValidationError,
     SecurityValidator,
@@ -301,6 +306,8 @@ class ApiBridge:
         validated_download: str = self._validator.validate_url(
             download_url, verify_dns=False
         )
+        if is_patreon_post_url(validated_download):
+            raise ValueError(PATREON_POST_DOWNLOAD_URL_GUIDE)
 
         dl_path_lower: str = urlparse(validated_download).path.lower()
         if dl_path_lower.endswith(".ts4script"):
