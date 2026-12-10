@@ -22,7 +22,7 @@ import shutil
 import threading
 from typing import Any, Iterator
 import unicodedata
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
 import uuid
 
 import requests
@@ -84,6 +84,28 @@ HTML_SNIFF_PREFIXES: tuple[bytes, ...] = (
     b"<meta",
     b"<script",
 )
+SIMFILESHARE_DOWNLOAD_PATH_PATTERN: re.Pattern[str] = re.compile(r"^/download/\d+/?$")
+
+
+def _build_simfileshare_direct_download_url(final_url: str) -> str | None:
+    """SimFileShare 다운로드 안내 페이지 주소에 직접 다운로드 파라미터(?dl)를 붙여 반환합니다.
+
+    이미 dl 파라미터가 포함되어 있거나 SimFileShare 파일 다운로드 경로(/download/<id>/)가
+    아닌 경우에는 None을 반환합니다.
+    """
+    parsed = urlparse(final_url)
+    hostname: str = (parsed.hostname or "").strip().lower().rstrip(".")
+    if hostname != "simfileshare.net" and not hostname.endswith(".simfileshare.net"):
+        return None
+    if not SIMFILESHARE_DOWNLOAD_PATH_PATTERN.match(parsed.path):
+        return None
+    query_params = parse_qs(parsed.query, keep_blank_values=True)
+    if "dl" in query_params:
+        return None
+    new_query: str = f"{parsed.query}&dl" if parsed.query else "dl"
+    return urlunparse(
+        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, "")
+    )
 
 
 class DownloadResponseError(Exception):
@@ -620,15 +642,20 @@ class DownloadEngine:
         self,
         url: str,
         job_dir: Path,
+        *,
+        _allow_simfileshare_dl_retry: bool = True,
     ) -> tuple[Path, str]:
         """리다이렉트 전 구간·DNS IP를 검증하며 격리 폴더로 스트리밍 다운로드합니다.
 
         응답 헤더나 URL에 확장자가 없는 경우, 다운로드된 격리 파일의 매직 넘버(DBPF/PK)를
         확인하여 .package 또는 .zip 확장자를 안전하게 보정합니다.
+        SimFileShare 다운로드 경로(/download/<id>/)가 중간 안내 HTML 페이지를 반환한 경우에는
+        보안 검증을 거쳐 동일 경로의 직접 다운로드 주소(?dl)로 1회 자동 재시도합니다.
 
         Args:
             url: 최초 다운로드 URL.
             job_dir: 임시 격리 작업 디렉터리 경로.
+            _allow_simfileshare_dl_retry: SimFileShare ?dl 직접 다운로드 1회 재시도 허용 여부.
 
         Returns:
             (격리 폴더에 저장된 파일 경로, 최종 목적지 URL) 튜플.
@@ -643,6 +670,7 @@ class DownloadEngine:
         )
         visited_urls: list[str] = [current_url]
         max_download_bytes: int = self.db.get_max_zip_size_mb() * BYTES_PER_MEGABYTE
+        retry_direct_url: str | None = None
 
         with self._acquire_http_session() as session:
             response: requests.Response | None = None
@@ -744,24 +772,47 @@ class DownloadEngine:
                         or (not has_explicit_ext and _is_html_content_type(content_type))
                     )
                 ):
-                    response_title, response_preview = _extract_html_diagnostics(
-                        staged_file
-                    )
-                    if staged_file.exists():
-                        staged_file.unlink()
-                    raise DownloadResponseError(
-                        "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
-                        "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
-                        "잠시 후 다시 시도하거나 링크를 확인해 주세요.",
-                        content_type=content_type,
-                        response_title=response_title,
-                        response_preview=response_preview,
-                        final_url=final_url,
-                    )
+                    if _allow_simfileshare_dl_retry:
+                        candidate_retry_url: str | None = (
+                            _build_simfileshare_direct_download_url(final_url)
+                        )
+                        if candidate_retry_url is not None:
+                            if staged_file.exists():
+                                staged_file.unlink()
+                            # 현재 응답/세션을 닫은 뒤 블록 밖에서 ?dl 주소로 1회 재시도
+                            retry_direct_url = candidate_retry_url
 
-                return staged_file, final_url
+                    if retry_direct_url is None:
+                        response_title, response_preview = _extract_html_diagnostics(
+                            staged_file
+                        )
+                        if staged_file.exists():
+                            staged_file.unlink()
+                        raise DownloadResponseError(
+                            "서버가 파일 대신 웹페이지(HTML)를 반환했습니다. "
+                            "일시적인 서버 과부하·접근 제한이거나 직접 다운로드 링크가 아닐 수 있으니 "
+                            "잠시 후 다시 시도하거나 링크를 확인해 주세요.",
+                            content_type=content_type,
+                            response_title=response_title,
+                            response_preview=response_preview,
+                            final_url=final_url,
+                        )
+                else:
+                    return staged_file, final_url
             finally:
                 response.close()
+
+        if retry_direct_url is not None:
+            return self._download_with_redirect_validation(
+                url=retry_direct_url,
+                job_dir=job_dir,
+                _allow_simfileshare_dl_retry=False,
+            )
+
+        raise DownloadResponseError(
+            "다운로드 응답을 처리하지 못했습니다.",
+            final_url=current_url,
+        )
 
     def _deploy_staged_files(
         self,

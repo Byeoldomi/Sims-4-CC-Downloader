@@ -363,9 +363,13 @@ def test_download_html_or_empty_response_reports_failed_not_blocked(
 ) -> None:
     """서버가 파일 대신 HTML 웹페이지나 빈 응답을 반환하면 보안차단이 아닌 실패 사유로 안내하는지 검증합니다."""
     dl_url = "https://simfileshare.net/download/1150208/"
+    dl_retry_url = f"{dl_url}?dl"
     cfg, db, _, bridge, _ = _make_test_env(
         tmp_path,
-        routes={dl_url: _FakeStreamResponse(body, headers=headers)},
+        routes={
+            dl_url: _FakeStreamResponse(body, headers=headers),
+            dl_retry_url: _FakeStreamResponse(body, headers=headers),
+        },
     )
 
     reg = bridge.register_cc_item(
@@ -392,7 +396,8 @@ def test_download_html_or_empty_response_reports_failed_not_blocked(
     log_files = list(cfg.logs_dir.glob("download_*.jsonl"))
     assert len(log_files) == 1
     log_record = json.loads(log_files[0].read_text(encoding="utf-8").strip().splitlines()[-1])
-    assert log_record["final_url"] == dl_url
+    expected_final_url = dl_retry_url if body else dl_url
+    assert log_record["final_url"] == expected_final_url
     assert log_record["content_type"] == headers["Content-Type"]
     if b"<title>Wait</title>" in body:
         assert log_record["response_title"] == "Wait"
@@ -514,6 +519,10 @@ def test_download_blocked_hta_and_truncated_script_diagnostics(
                 huge_unclosed_style,
                 headers={"Content-Type": "text/html; charset=utf-8"},
             ),
+            f"{truncated_html_url}?dl": _FakeStreamResponse(
+                huge_unclosed_style,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
         },
     )
 
@@ -552,3 +561,56 @@ def test_download_blocked_hta_and_truncated_script_diagnostics(
     log_record = json.loads(log_files[0].read_text(encoding="utf-8").strip().splitlines()[-1])
     assert log_record["response_title"] == "Gateway Timeout"
     assert "css_padding" not in log_record["response_preview"]
+
+
+def test_download_simfileshare_html_landing_auto_retries_with_dl(
+    tmp_path: Path,
+) -> None:
+    """SimFileShare가 안내 HTML 페이지를 반환하면 자동으로 ?dl 주소로 1회 재시도해 정상 다운로드하는지 검증합니다."""
+    landing_url = "https://simfileshare.net/download/1150208/"
+    direct_url = "https://simfileshare.net/download/1150208/?dl"
+    landing_html = (
+        b"<!DOCTYPE html><html><head><title>Sim File Share - Filehosting for Simmers</title></head>"
+        b"<body>Toddlers_ HalfBun by KiaraZurk.package (2.7 MB) Download Advert: This is an advert.</body></html>"
+    )
+    valid_package_bytes = MAGIC_NUMBER_DBPF + b"REAL_SIMFILESHARE_PACKAGE_CONTENT"
+
+    _, db, _, bridge, mods_dir = _make_test_env(
+        tmp_path,
+        routes={
+            landing_url: _FakeStreamResponse(
+                landing_html,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            direct_url: _FakeStreamResponse(
+                valid_package_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="Toddlers_ HalfBun by KiaraZurk.package"',
+                },
+            ),
+        },
+    )
+
+    reg = bridge.register_cc_item(
+        name="Half Bun for Toddlers",
+        creator_name="KiaraZurk",
+        source_url="https://www.patreon.com/posts/1150208",
+        download_url=landing_url,
+        category="hair",
+        sub_folder="CAS/KiaraZurk",
+    )
+    assert reg["ok"] is True
+    item_id: int = reg["data"]["item"]["id"]
+
+    res = bridge.download_cc_item(item_id)
+    assert res["ok"] is True
+    assert res["data"]["status"] == "completed"
+    assert res["data"]["final_url"] == direct_url
+    assert (
+        mods_dir / "CAS" / "KiaraZurk" / "Toddlers_ HalfBun by KiaraZurk.package"
+    ).exists()
+
+    saved_item = db.get_cc_item_by_id(item_id)
+    assert saved_item is not None
+    assert saved_item["status"] == "completed"
